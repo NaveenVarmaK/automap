@@ -2,6 +2,7 @@ from tools.rml_tools import get_csv_schema, get_ontology_subgraph
 from agents.schema_agent import call_schema_llm
 from agents.mapper_agent import call_mapper_llm
 from agents.schema_alignment_agent import call_schema_alignment_agent
+from agents.cq_path_validator import validate_cqs_with_paths
 from agents.cq_to_sparql_agent import batch_cq_to_sparql, extract_yarrrml_prefixes, extract_yarrrml_mapping_context, probe_kg_types_and_predicates, build_kg_grounding_block
 from agents.cq_generator_agent import generate_cqs
 from agents.yarrrml_coordinator import coordinate_yarrrml_generation
@@ -1535,6 +1536,12 @@ def _save_sparql_report(results: list, run_dir: str, retry: int = 0) -> None:
             f.write(f"  SPARQL  :\n")
             for line in r["sparql"].strip().splitlines():
                 f.write(f"    {line}\n")
+            if r.get("plan"):
+                f.write(f"  Plan    : {_json.dumps(r['plan'], ensure_ascii=False)}\n")
+            if r.get("relaxed_entities"):
+                f.write(f"  Relaxed : {r['relaxed_entities']} (not in KG; pattern checked with any value)\n")
+            if r.get("answers_sample"):
+                f.write(f"  Sample  : {_json.dumps(r['answers_sample'], ensure_ascii=False)[:300]}\n")
             if r.get("diagnosis"):
                 f.write(f"  Diagnosis: {r['diagnosis']}\n")
             f.write("\n")
@@ -1667,9 +1674,46 @@ def sparql_cq_validator_node(state: AgentState):
             print(f"  [SPARQL CQ Validator] KG probe: {len(kg_probe.get('classes', []))} class(es), "
                   f"{len(kg_probe.get('predicates', []))} predicate(s) found")
 
-        print(f"  [SPARQL CQ Validator] Translating {len(all_cqs)} CQ(s) to SPARQL ...")
+        # ── Plan-and-retrieve validation (default) ───────────────────────
+        # The LLM only picks relation paths from the KG's real schema; SPARQL is built
+        # deterministically and entities are linked to actual KG terms (agents/cq_path_validator.py).
+        # CQ_VALIDATOR=sparql restores the legacy LLM-written ASK queries for every CQ.
+        validator_mode = os.environ.get("CQ_VALIDATOR", "path").strip().lower()
+        legacy_cqs = list(all_cqs)
+        if validator_mode == "path":
+            print(f"  [SPARQL CQ Validator] Validating {len(all_cqs)} CQ(s) with relation-path planning ...")
+            path_results = validate_cqs_with_paths(
+                store, all_cqs,
+                prefix_map=yarrrml_prefix_map,
+                ontology_path=state.get("ontology_path"),
+                prompt_dump_path=os.path.join(state.get("run_dir", "data/output/debug"),
+                                              "debug", "cq_plan_prompt.txt"),
+            )
+            fallback = os.environ.get("CQ_VALIDATOR_FALLBACK", "1").strip().lower() not in ("0", "false", "no")
+            legacy_cqs = []
+            for item in path_results:
+                cq = item["cq"]
+                item["source"] = "user_cq" if cq in user_cqs else "generated_cq"
+                if item["passed"] is None and fallback:
+                    print(f"    [FALLBACK] planner failed, using legacy SPARQL translation: {cq[:60]}")
+                    legacy_cqs.append(cq)
+                    continue
+                status = {True: "PASS", False: "FAIL", None: "SKIP"}[item["passed"]]
+                src_label = "user CQ" if item["source"] == "user_cq" else "auto CQ"
+                note = ""
+                if item.get("relaxed_entities"):
+                    note = f"  (example value(s) not in KG, pattern checked: {item['relaxed_entities']})"
+                if item.get("replanned"):
+                    note += "  (replanned)"
+                print(f"    [{status}]  [{src_label}] {cq[:70]}{note}")
+                if item["passed"] is False:
+                    print(f"           ↳ {item['diagnosis'][:200]}")
+                results.append(item)
+
+    if all_cqs and legacy_cqs:
+        print(f"  [SPARQL CQ Validator] Translating {len(legacy_cqs)} CQ(s) to SPARQL ...")
         cq_sparql_list = batch_cq_to_sparql(
-            all_cqs, ontology_info, base_uri=base_uri,
+            legacy_cqs, ontology_info, base_uri=base_uri,
             yarrrml_prefix_map=yarrrml_prefix_map,
             mapping_context=mapping_context,
             kg_grounding_block=kg_grounding or None,

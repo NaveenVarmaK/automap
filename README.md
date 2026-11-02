@@ -48,7 +48,7 @@ stateDiagram-v2
 ### Key Features
 
 * **Decentralised YARRRML Generation:** YARRRML generation is split across three specialised agents — `PrefixAgent`, `EntityAgent`, and `RelationshipAgent`. The prefix and entity agents run in parallel, reducing overall generation time. Prefix declarations are reused via KV-caching so the prefix block is not regenerated on every retry.
-* **Competency Question (CQ) Validation:** Auto-generates CQs from the schema and ontology, or accepts user-provided CQs. CQs are translated to SPARQL `ASK` queries by an LLM agent and executed against the materialised KG using an in-process [pyoxigraph](https://pyoxigraph.readthedocs.io/) store — no external SPARQL endpoint, username, or port configuration required.
+* **Competency Question (CQ) Validation:** Auto-generates CQs from the schema and ontology, or accepts user-provided CQs. CQs are validated with a plan-and-retrieve approach (RoG-style, `agents/cq_path_validator.py`): the KG's real classes and relations are introspected, the LLM only outputs a JSON relation-path plan (never SPARQL), entity mentions are linked to actual KG terms (so `1999` matches `"1999"^^xsd:gYear`), and the SPARQL is built deterministically and executed in an in-process [pyoxigraph](https://pyoxigraph.readthedocs.io/) store. Empty plans trigger one replanning round with execution feedback; concepts the KG lacks are reported as precise diagnoses to the refiner. Set `CQ_VALIDATOR=sparql` for the legacy LLM-written `ASK` queries (also used as automatic fallback when the planner fails).
 * **SHACL Validation (Astrea + rdflib fallback):** Optional `--shacl` flag generates ontology-derived shapes using a three-tier strategy: (1) Astrea REST API, (2) local rdflib-based shape generation from OWL class/property declarations, (3) structural correctness shapes as a last resort. Violations trigger a targeted re-generation loop.
 * **Multi-Agent Orchestration:** Specialised agents for schema analysis, ontology scouting, semantic mapping, schema alignment, CQ generation, YARRRML architecture, logic refinement, and SPARQL validation.
 * **Self-Correction Loop:** Automatic syntax validation and logical refinement with up to 10 syntax retries and 6 logic retries.
@@ -75,7 +75,43 @@ stateDiagram-v2
 | **Logic Refiner** | Checks for structural issues (disconnected mappings, missing columns, wrong datatypes); retries on failure. |
 | **KG Generator** | Materialises the KG from the final YARRRML using `morph-kgc`. |
 | **SHACL Validator** | (Optional, `--shacl`) Generates ontology-derived shapes via Astrea → rdflib local → structural fallback; validates the KG with pyshacl; retries on violations. |
-| **SPARQL CQ Validator** | Translates CQs to SPARQL `ASK` queries (LLM) and executes them against an in-process pyoxigraph store; retries on failures with structured feedback. |
+| **SPARQL CQ Validator** | LLM plans relation paths over the introspected KG schema; entities are linked to real KG terms and the SPARQL is generated and executed deterministically (pyoxigraph). Replans once on empty results; failures carry exact diagnoses (missing concept, path break point, available relations) for the refiner. |
+
+---
+
+## CQ Validation: GraphStrider Plan-and-Retrieve
+
+Competency Question validation is adapted from **GraphStrider**, a data-agnostic, RoG-style ("Reasoning on Graphs") KGQA pipeline. It replaces the earlier approach where the LLM wrote complete `ASK` queries. That approach often produced false FAILs: predicates that didn't exist (`dbo:starring`), and literals with the wrong datatype (`dbo:startYear 1999` when the KG stores `"1999"^^xsd:gYear`).
+
+**How a CQ is validated** (`agents/cq_path_validator.py`):
+
+1. **KG introspection** (no LLM): reads the classes and relations present in the materialised KG, with the classes each relation connects, literal datatypes and real examples. It also lists ontology terms the mapping never produced.
+2. **Planning** (1 LLM call per CQ): the LLM returns only a JSON relation-path plan built from those names, never SPARQL:
+   ```json
+   {"parts": [{"plans": [{"constraints": [{"entity": "Diamonds", "path": ["~dbo:title", "ex:hasPerson"]}]}]}],
+    "missing": []}
+   ```
+   - A constraint starts from a `class` (all its instances; used for generic CQs such as "a given film") or from an `entity` named in the question.
+   - `rel` walks subject → object and `~rel` walks object → subject.
+   - Constraints in one plan are intersected. A multi-part question ("job **and** date of birth") is split into parts, and every part must pass.
+   - Concepts that no relation represents go into `missing`, which is a definite FAIL.
+3. **Entity linking** (no LLM): each mention is matched against real KG terms (literals of any datatype, labels, IRI local names), first exactly, then fuzzily.
+4. **Deterministic execution**: each plan becomes one SPARQL query built from the real IRIs and runs in pyoxigraph.
+5. **Replanning** (optional, 1 LLM call): if a part returns nothing, the LLM is told where the path broke and which relations the start node really has.
+6. **Diagnosis**: each failure carries an exact reason (missing concept, path break point, available relations), which is passed to the YARRRML refiner.
+
+If the planner fails on a CQ, that CQ falls back to the legacy LLM-written `ASK` translator (`agents/cq_to_sparql_agent.py`). The planning prompt is saved to `<run_dir>/debug/cq_plan_prompt.txt`, and each entry in `sparql_validation.txt` shows its plan, sample answers and any relaxed example values.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `CQ_VALIDATOR` | `path` | `path` = GraphStrider plan-and-retrieve, `sparql` = legacy LLM-written ASK queries |
+| `CQ_VALIDATOR_FALLBACK` | `1` | Retry CQs the planner cannot handle with the legacy translator |
+| `CQ_REPLAN_ROUNDS` | `1` | Extra LLM rounds with execution feedback when a plan returns nothing |
+| `CQ_PLAN_MAX_PLANS` | `3` | Alternative plans per question part |
+| `CQ_PLAN_MAX_HOPS` | `4` | Maximum relations per path |
+| `CQ_RELAX_UNLINKED` | `1` | Example values that aren't in the data (e.g. "e.g., SC") are checked as "any value" |
+| `CQ_PLAN_WORKERS` | `4` | CQs planned in parallel |
+| `CQ_LINK_TOP_K` | `5` | Entity-linking candidates per mention |
 
 ---
 
