@@ -16,7 +16,15 @@ _SYSTEM_PROMPT = """Analyze a CSV structure.
 def call_schema_llm(schema_data: dict):
     llm = get_llm(role="schema_agent")
 
-    human_prompt = f"""Columns: {schema_data['columns']}
+    if schema_data.get("structure"):  # JSON / XML input: logical sources instead of flat columns
+        human_prompt = f"""{schema_data['structure']}
+
+This is a nested {schema_data.get('input_format', 'JSON/XML').upper()} file split into the logical sources above
+(not a CSV). Analyze it the same way: per source, the entity it describes, the meaning of each field,
+identifiers, and how the sources relate (child sources are nested inside their parent).
+"""
+    else:
+        human_prompt = f"""Columns: {schema_data['columns']}
 Sample Data: {schema_data['sample']}
 
 Analyze this CSV structure now.

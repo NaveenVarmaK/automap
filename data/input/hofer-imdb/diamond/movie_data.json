@@ -1,0 +1,108 @@
+{
+  "movies": [
+    {
+      "movie_id": "tt0167423",
+      "primaryTitle": "Diamonds",
+      "originalTitle": "Diamonds",
+      "startYear": 1999,
+      "runtimeMinutes": 91,
+      "genres": [
+        "Comedy",
+        "Mystery"
+      ],
+      "isAdult": false,
+      "titleType": "movie",
+      "credits": [
+        {
+          "ordering": 1,
+          "category": "actor",
+          "person": {
+            "person_id": "nm0000018",
+            "primaryName": "Kirk Douglas",
+            "birthYear": 1916,
+            "deathYear": 2020
+          }
+        },
+        {
+          "ordering": 2,
+          "category": "actress",
+          "person": {
+            "person_id": "nm0000002",
+            "primaryName": "Lauren Bacall",
+            "birthYear": 1924,
+            "deathYear": 2014
+          }
+        },
+        {
+          "ordering": 3,
+          "category": "actor",
+          "person": {
+            "person_id": "nm0000101",
+            "primaryName": "Dan Aykroyd",
+            "birthYear": 1952
+          }
+        },
+        {
+          "ordering": 4,
+          "category": "actor",
+          "person": {
+            "person_id": "nm0021607",
+            "primaryName": "Corbin Allred",
+            "birthYear": 1979
+          }
+        },
+        {
+          "ordering": 5,
+          "category": "director",
+          "person": {
+            "person_id": "nm0038875",
+            "primaryName": "John Asher",
+            "birthYear": 1971
+          }
+        },
+        {
+          "ordering": 6,
+          "category": "writer",
+          "person": {
+            "person_id": "nm0441631",
+            "primaryName": "Allan Aaron Katz"
+          }
+        },
+        {
+          "ordering": 7,
+          "category": "producer",
+          "person": {
+            "person_id": "nm4500812",
+            "primaryName": "Patricia Green"
+          }
+        },
+        {
+          "ordering": 8,
+          "category": "composer",
+          "person": {
+            "person_id": "nm0006107",
+            "primaryName": "Joel Goldsmith",
+            "birthYear": 1957,
+            "deathYear": 2012
+          }
+        },
+        {
+          "ordering": 9,
+          "category": "cinematographer",
+          "person": {
+            "person_id": "nm0254580",
+            "primaryName": "Paul Elliott"
+          }
+        },
+        {
+          "ordering": 10,
+          "category": "editor",
+          "person": {
+            "person_id": "nm0002706",
+            "primaryName": "David L. Bertman"
+          }
+        }
+      ]
+    }
+  ]
+}

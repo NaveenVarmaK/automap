@@ -1,4 +1,8 @@
 from tools.rml_tools import get_csv_schema, get_ontology_subgraph
+from tools.source_profiler import (
+    detect_format, profile_input, schema_raw as profile_schema_raw, profile_from_state,
+    repair_nested_references, yaml_flow_scalar,
+)
 from agents.schema_agent import call_schema_llm
 from agents.mapper_agent import call_mapper_llm
 from agents.schema_alignment_agent import call_schema_alignment_agent
@@ -395,11 +399,13 @@ def _normalize_yarrrml_structure(yarrrml_str: str) -> str:
         sources = mblock.get("sources", [])
         lines.append("    sources:")
         for s in sources:
+            # Quote only when YAML needs it (e.g. JSONPath iterators "$.items[*]");
+            # plain CSV paths are emitted exactly as before.
             if isinstance(s, list):
-                inner = ", ".join(str(x) for x in s)
+                inner = ", ".join(yaml_flow_scalar(x) for x in s)
                 lines.append(f"      - [{inner}]")
             else:
-                lines.append(f"      - [{s}]")
+                lines.append(f"      - [{yaml_flow_scalar(s)}]")
 
         # Subject
         subj = mblock.get("s", "")
@@ -451,17 +457,40 @@ def _sanitize_iri_values(yarrrml_str: str) -> str:
 
 
 def schema_agent_node(state):
-    # 1. Physical extraction (The Tool)
-    raw_schema = get_csv_schema(state["csv_path"])
+    input_format = detect_format(state["csv_path"])
+    profile_dict = None
 
-    # 2. Detect columns with all unique values — safe as URI keys
-    try:
-        import pandas as pd
-        df = pd.read_csv(state["csv_path"])
-        unique_cols = [col for col in df.columns if df[col].nunique() == len(df)]
-    except Exception:
-        unique_cols = []
-    raw_schema["unique_columns"] = unique_cols
+    if input_format == "csv":
+        # 1. Physical extraction (The Tool)
+        raw_schema = get_csv_schema(state["csv_path"])
+
+        # 2. Detect columns with all unique values — safe as URI keys
+        try:
+            import pandas as pd
+            df = pd.read_csv(state["csv_path"])
+            unique_cols = [col for col in df.columns if df[col].nunique() == len(df)]
+        except Exception:
+            unique_cols = []
+        raw_schema["unique_columns"] = unique_cols
+        try:
+            profile_dict = profile_input(state["csv_path"]).to_dict()
+        except Exception:
+            profile_dict = None
+    else:
+        # JSON / XML: logical sources + normalised copy with parent keys (tools/source_profiler.py)
+        sources_dir = os.path.join(state.get("run_dir", "data/output/debug"), "sources")
+        profile = profile_input(state["csv_path"], sources_dir)
+        raw_schema = profile_schema_raw(profile)
+        profile_dict = profile.to_dict()
+        print(f"  [Schema] {input_format.upper()} input: {len(profile.sources)} logical source(s) "
+              f"({', '.join(f'{s.id}={s.iterator}' for s in profile.sources)}); "
+              f"normalised copy: {profile.sources[0].path}")
+        try:
+            import json as _json
+            with open(os.path.join(sources_dir, "input_profile.json"), "w") as fh:
+                _json.dump(profile_dict, fh, indent=2, default=str)
+        except Exception:
+            pass
 
     # 3. Semantic understanding (The Agent)
     analysis = call_schema_llm(raw_schema)
@@ -472,6 +501,8 @@ def schema_agent_node(state):
             "raw": raw_schema,
             "analysis": analysis
         },
+        "input_format": input_format,
+        "input_profile": profile_dict,
         "messages": [f"Schema Agent: Identified data as {analysis[:50]}..."]
     }
 
@@ -486,8 +517,13 @@ def ontology_scout_node(state):
 
 
 def mapper_agent_node(state):
+    schema_for_mapper = state["schema_info"]
+    _raw = (schema_for_mapper or {}).get("raw", {})
+    if _raw.get("structure"):  # JSON / XML: describe sources, not a flat column list
+        schema_for_mapper = (f"{_raw['structure']}\n\nSchema analysis:\n"
+                             f"{schema_for_mapper.get('analysis', '')}")
     mapping = call_mapper_llm(
-        state["schema_info"],
+        schema_for_mapper,
         state["ontology_info"]
     )
     return {
@@ -861,6 +897,22 @@ def yarrrml_coordinator_node(state):
     if dedup_fixes:
         for fix in dedup_fixes:
             print(f"    [Coordinator] Dedup: {fix}")
+
+    # ── Nested input (JSON / XML): repair references across logical sources ──
+    # Parent fields used in a child mapping -> injected copies; child fields used in a
+    # parent mapping -> moved to a link mapping on the child source.
+    _profile = profile_from_state(state)
+    if _profile and _profile.format != "csv":
+        try:
+            _ydata = pyyaml.safe_load(yarrrml)
+            _nested_fixes = repair_nested_references(_ydata, _profile)
+            if _nested_fixes:
+                yarrrml = pyyaml.safe_dump(_ydata, sort_keys=False, default_flow_style=None,
+                                           allow_unicode=True, width=100000)
+                for _fix in _nested_fixes:
+                    print(f"    [Coordinator] Nested: {_fix}")
+        except Exception as _e:
+            print(f"    [Coordinator] Nested repair skipped ({type(_e).__name__}: {_e})")
 
     # ── Normalise YARRRML structure ─────────────────────────────
     # Converts block-style po entries (dicts, nested lists) to flow-style
@@ -1291,6 +1343,15 @@ def _internal_yarrrml_to_rml(yarrrml_content, csv_path):
         if needle in patched_rml:
             patched_rml = patched_rml.replace(needle, f'rml:source "{abs_csv_path}"')
             break
+
+    # Any other relative source that exists (e.g. the normalised JSON/XML copy in the
+    # run directory) is made absolute too, so morph-kgc finds it from any CWD.
+    def _abs_source(m):
+        src = m.group(1)
+        if not os.path.isabs(src) and os.path.exists(src):
+            return f'rml:source "{os.path.abspath(src)}"'
+        return m.group(0)
+    patched_rml = re.sub(r'rml:source "([^"]+)"', _abs_source, patched_rml)
 
     # ── Post-processing: fix any predicate map with rr:termType rr:Literal ──
     # RDF predicates can ONLY be IRIs — rr:Literal as a predicate termType is

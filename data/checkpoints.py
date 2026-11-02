@@ -4,7 +4,9 @@ import operator
 
 class AgentState(TypedDict):
     # Inputs
-    csv_path: str
+    csv_path: str                          # input data file (CSV, JSON or XML — name kept for compatibility)
+    input_format: str                      # "csv" | "json" | "xml" (set by the schema node)
+    input_profile: dict                    # logical sources of the input (tools/source_profiler.py)
     ontology_path: str
     base_uri: str
     competency_questions: list             # user-provided Competency Questions (optional)

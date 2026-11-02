@@ -1380,6 +1380,8 @@ def _auto_inject_missing_columns(
     data: dict,
     mappings: dict,
     missing_cols: list[str],
+    field_source: dict[str, str] | None = None,
+    mapping_source: dict[str, str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Deterministically inject missing CSV columns into the best-fit mapping
     using direct text insertion (no ruamel.yaml re-serialisation).
@@ -1435,8 +1437,17 @@ def _auto_inject_missing_columns(
         # Only override the primary when there is a strong semantic match:
         # the column prefix exactly appears in a non-primary mapping name.
         target = primary
+        if field_source:
+            # Nested input: a field can only be read by mappings iterating over its own source.
+            same_source = [m for m in mappings if mapping_source and
+                           mapping_source.get(m) == field_source.get(col)]
+            if not same_source:
+                still_missing.append(col)
+                continue
+            target = sorted(same_source, key=lambda m: -len([
+                e for e in (mappings[m].get("po") or []) if isinstance(e, list) and len(e) >= 3]))[0]
         col_prefix = col_lower.replace("_", "")[:6]
-        for mname in mappings:
+        for mname in ([] if field_source else mappings):
             if mname == primary:
                 continue
             m_lower_clean = mname.lower().replace("_", "").replace("mapping", "")
@@ -2053,6 +2064,14 @@ def call_refiner_llm(state: AgentState) -> dict:
     # Merge current + previous conflict columns
     all_conflict_cols = current_conflict_cols | prev_conflict_cols
 
+    # ── Nested input (JSON / XML): every reference must belong to the mapping's source ──
+    from tools.source_profiler import (
+        is_nested, profile_from_state, foreign_reference_errors, mapping_source_ids,
+    )
+    _nested_profile = profile_from_state(state) if is_nested(state) else None
+    if _nested_profile and mappings:
+        all_errors.extend(foreign_reference_errors(mappings, _nested_profile))
+
     # ── Fix 1: FLAT→MULTI-NODE override ───────────────────────────
     # If the entity agent produced >1 mapping but the alignment label says
     # FLAT, promote to MULTI-NODE so the relationship agent runs on next retry.
@@ -2073,14 +2092,19 @@ def call_refiner_llm(state: AgentState) -> dict:
         # Columns that are entirely empty in the CSV cannot be
         # meaningfully mapped — tolerate their omission.
         if missing:
-            csv_path = state.get("csv_path", "")
-            empty_cols = _detect_empty_columns(csv_path)
+            if _nested_profile:
+                empty_cols = set(schema_info.get("raw", {}).get("empty_columns", []))
+            else:
+                csv_path = state.get("csv_path", "")
+                empty_cols = _detect_empty_columns(csv_path)
             if empty_cols:
                 missing = [c for c in missing if c not in empty_cols]
         if missing:
             # ── Auto-inject before burning an LLM retry ────────
             yarrrml, missing, inject_fixes = _auto_inject_missing_columns(
-                yarrrml, data, mappings, missing
+                yarrrml, data, mappings, missing,
+                field_source=_nested_profile.source_of_field() if _nested_profile else None,
+                mapping_source=mapping_source_ids(mappings, _nested_profile) if _nested_profile else None,
             )
             if inject_fixes:
                 data = _parse_yarrrml(yarrrml) or data

@@ -166,7 +166,8 @@ def main():
         print(f"  [INFO] Base URI normalised to: {raw_base_uri}")
 
     initial_state = {
-        "csv_path": os.getenv("INPUT_CSV_PATH"),
+        # Input data file: CSV, JSON or XML (INPUT_DATA_PATH; INPUT_CSV_PATH kept for compatibility)
+        "csv_path": os.getenv("INPUT_DATA_PATH") or os.getenv("INPUT_CSV_PATH"),
         "ontology_path": os.getenv("INPUT_ONTOLOGY_PATH"),
         "base_uri": raw_base_uri,
         "competency_questions": competency_questions,
@@ -442,7 +443,7 @@ def main():
                     print("   Level 2 evaluation will be skipped.")
 
             if "csv_path" not in result:
-                result["csv_path"] = os.getenv("INPUT_CSV_PATH")
+                result["csv_path"] = os.getenv("INPUT_DATA_PATH") or os.getenv("INPUT_CSV_PATH")
 
             metrics = evaluate(
                 levels=eval_levels,

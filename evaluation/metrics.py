@@ -432,12 +432,23 @@ def level3_column_coverage(
     if not csv_path or not os.path.isfile(csv_path):
         return {"L3_skipped": True, "L3_skip_reason": "csv_path missing"}
 
-    try:
-        df = pd.read_csv(csv_path, nrows=5)
-    except Exception as exc:
-        return {"L3_skipped": True, "L3_skip_reason": f"csv read error: {exc}"}
-
-    csv_columns = list(df.columns)
+    nested_profile = result.get("input_profile") if result.get("input_format", "csv") != "csv" else None
+    if nested_profile:
+        # JSON / XML: "columns" are the mappable fields of all logical sources;
+        # the value check uses each field's first example value.
+        first_values = {}
+        for src in nested_profile.get("sources", []):
+            for f in src.get("fields", []):
+                ex = (src.get("stats", {}).get(f, {}) or {}).get("examples") or []
+                first_values.setdefault(f, ex[0] if ex else "")
+        csv_columns = list(first_values)
+        df = None
+    else:
+        try:
+            df = pd.read_csv(csv_path, nrows=5)
+        except Exception as exc:
+            return {"L3_skipped": True, "L3_skip_reason": f"csv read error: {exc}"}
+        csv_columns = list(df.columns)
     total = len(csv_columns)
 
     # ── Method 1: YARRRML template references (ground truth) ──
@@ -456,7 +467,7 @@ def level3_column_coverage(
     # ── Method 2: Literal-value match (first row) ────────────
     mapped_val = set()
     if g is not None:
-        first_row = df.iloc[0].astype(str).to_dict()
+        first_row = df.iloc[0].astype(str).to_dict() if df is not None else first_values
         all_objects_str = {str(o) for _, _, o in g}
         for col, val in first_row.items():
             if val and val != "nan" and val in all_objects_str:

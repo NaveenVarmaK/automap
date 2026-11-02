@@ -228,7 +228,24 @@ Any column reference like $(xyz) MUST match one of the above exactly.
     # the subject ID — producing only 4 URIs for thousands of rows and making
     # subject-level triple matching impossible.
     pk_hint_section = ""
-    if csv_columns:
+    from tools.source_profiler import is_nested, profile_from_state, nested_mapping_guide
+    nested = is_nested(state)
+    if nested:
+        # JSON / XML: sources + fields replace the flat column list; per-source key hints
+        _profile = profile_from_state(state)
+        csv_column_section = f"""
+### STRICT RULE: Only use fields listed below — do NOT invent references:
+DATA SOURCES:
+{state.get("schema_info", {}).get("raw", {}).get("structure", "")}
+
+{nested_mapping_guide(_profile)}
+"""
+        _keys = [f"  - source {s.id}: " + (", ".join(f"$({f})" for f in s.unique_fields[:3])
+                                            or f"no unique field — use $({s.link_fields[0]})")
+                 for s in (_profile.sources if _profile else [])]
+        pk_hint_section = "\n### IDENTIFIER FIELDS PER SOURCE (unique per record — use in subject templates):\n" \
+                          + "\n".join(_keys) + "\n"
+    if csv_columns and not nested:
         # Agnostic PK detection: only generic suffix/exact patterns, no dataset-specific names
         _pk_generics = {'id', 'idx', 'index', 'row_id', 'rowid'}
         _pk_suffixes = ('_id', '_no', '_num', '_code', '_key', '_number', '_uuid', '_hash')
@@ -462,6 +479,12 @@ Predicates (po: first items) may still use ontology prefixes like dbo:, schema:,
 Only the SUBJECT templates must use the {_pfx}: prefix.
 """
 
+    if nested:
+        target_section = (f"Input file: {csv_name} (nested {state.get('input_format', '').upper()}). "
+                          "Each mapping's sources line MUST be the `sources line` of the source it iterates over.")
+    else:
+        target_section = f"Target CSV: {csv_name}\nSource format (use exactly): [{csv_source}]"
+
     # ── Dynamic human message (changes per call) ──
     # At attempt 3+, aggressively truncate to prevent context overflow (400 error).
     retry_count = state.get("retry_count", 0)
@@ -474,8 +497,7 @@ Only the SUBJECT templates must use the {_pfx}: prefix.
 {pk_hint_section}
 {alignment_section_trimmed}
 {feedback_trimmed}
-Target CSV: {csv_name}
-Source format (use exactly): [{csv_source}]
+{target_section}
 Ontology Context: {ontology_trimmed}
 
 Generate the mappings: block now.
@@ -488,8 +510,7 @@ Generate the mappings: block now.
 {cq_section}
 {feedback_section}
 {injected_constraints_section}
-Target CSV: {csv_name}
-Source format (use exactly): [{csv_source}]
+{target_section}
 Ontology Context: {ontology}
 Mapping Plan: {mapping}
 

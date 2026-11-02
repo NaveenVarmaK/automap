@@ -115,6 +115,56 @@ If the planner fails on a CQ, that CQ falls back to the legacy LLM-written `ASK`
 
 ---
 
+## JSON & XML Input (nested data)
+
+Besides CSV, the pipeline accepts **JSON** and **XML** files (`INPUT_DATA_PATH=data.json` / `data.xml`). Nested data
+is not one table, so `tools/source_profiler.py` describes the input as a set of **logical sources** — one per
+kind of record — and the mappings use real `~jsonpath` / `~xpath` iterators:
+
+| Input | Logical sources | Example references |
+|---|---|---|
+| CSV | one source (the rows) | `$(movie_id)` |
+| JSON | one per array of records, e.g. `$.movies[*]`, `$.movies[*].credits[*]` | `$(person.primaryName)` |
+| XML | one per repeated element, e.g. `/movies/movie`, `/movies/movie/credit` | `$(@id)`, `$(person/primaryName)` |
+
+**Why a normalised copy.** RML engines cannot step from a nested record up to its parent (JSONPath has no
+parent axis and morph-kgc ignores XPath `../`), so a child record cannot build its parent's IRI, and nested
+records with equal keys silently merge. The profiler therefore writes `<run_dir>/sources/<name>.normalised.<ext>`
+(the original file is never modified) in which:
+
+* every record gets a positional id (`_<source>_rid`), and every child record gets a copy of its parent's
+  scalar fields under `_<parent>` (recursively), e.g. `$(_movies.movie_id)` (JSON) or `$(_movie/@id)` (XML);
+* arrays of plain values (`"genres": ["Comedy", "Mystery"]`, repeated `<genre>` elements) become a source with
+  one field, so each value yields its own triple;
+* keys are sanitised and renamed when two sources would share a field name, so every field belongs to exactly
+  one source; XML namespaces are stripped and missing XML attributes are emitted empty (treated as null).
+
+**What the agents see.** Instead of "columns + sample rows", the schema, mapper, alignment, entity, relationship
+and CQ-generation agents get a per-source profile (iterator, fields with type / presence / uniqueness /
+examples, injected link fields) plus rules for mapping nested data. The run's profile is saved to
+`<run_dir>/sources/input_profile.json`.
+
+**Deterministic safety nets** (no LLM call):
+
+1. **Source resolution** — every mapping's `sources:` is rewritten to the canonical spec (normalised file +
+   iterator) of the source its `$(...)` references belong to.
+2. **Nested repair** — a parent field used in a child mapping is rewritten to its injected copy, and a parent
+   mapping's po entry that uses fields of a nested source (e.g. `[dbo:genre, $(genres)]` on the Film mapping) is
+   moved to a generated link mapping on that source whose subject is the parent's IRI
+   (`FilmMapping_via_genres`, subject `mykg:$(_movies.movie_id)`). The LLM can map nested data "as if it were
+   flat" and still obtain the same triples a CSV mapping would.
+3. **Refiner** — a `FOREIGN FIELD REFERENCE` check reports references a mapping's source cannot see, and
+   missing-field auto-injection only targets mappings on the field's own source.
+
+CSV inputs take exactly the previous code paths (same prompts, same YARRRML post-processing).
+Test fixtures: `data/input/hofer-imdb/diamond/movie_data.json` / `.xml` hold the same data as `movie_data.csv`.
+
+**Limitations.** Whole files are loaded in memory; in XML an element is recognised as a record when it repeats
+under some parent (or is a direct child of a pure wrapper root), so a list that has a single entry everywhere
+is read as a nested field; arrays of arrays are stored as JSON strings; XML mixed content is not supported.
+
+---
+
 ## Observability & Debugging
 
 While [**LangGraph**](https://www.langchain.com/langgraph) is open-source, its primary visualisation tool, [**LangSmith**](https://docs.langchain.com/oss/python/langgraph/studio), often presents limitations:
@@ -201,7 +251,8 @@ Copy `.env.example` to `.env` and fill in your values. All variables are optiona
 
 | Variable | Description | Default |
 |---|---|---|
-| `INPUT_CSV_PATH` | **Required.** Path to the input CSV file | — |
+| `INPUT_DATA_PATH` | Path to the input data file: `.csv`, `.tsv`, `.json` or `.xml` (format detected from the extension). Takes precedence over `INPUT_CSV_PATH` | — |
+| `INPUT_CSV_PATH` | **Required** unless `INPUT_DATA_PATH` is set. Path to the input CSV file (kept for compatibility; JSON/XML paths work too) | — |
 | `INPUT_ONTOLOGY_PATH` | **Required.** Path to the input ontology (Turtle) | — |
 | `BASE_URI` | Base namespace for all generated subject URIs | `http://mykg.org/resource/` |
 

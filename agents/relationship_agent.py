@@ -340,8 +340,22 @@ Use URI templates instead: `[predicate, prefix:Class/$(fk_col)~iri]`
             + "\nOnly add NEW predicates that are NOT already listed above.\n"
         )
 
+    nested_section = ""
+    from tools.source_profiler import is_nested, profile_from_state, nested_mapping_guide
+    if is_nested(state):
+        nested_section = f"""
+### DATA SOURCES (nested input — each mapping iterates over ONE source):
+{state.get("schema_info", {}).get("raw", {}).get("structure", "")}
+
+{nested_mapping_guide(profile_from_state(state))}
+An entry added to a mapping may ONLY reference fields of that mapping's source (or its link fields).
+A parent->child link whose fields live in the child source may be added to the parent mapping: it is moved
+to a link mapping on the child source automatically.
+
+"""
+
     human_prompt = f"""{alignment_section}
-{cq_section}
+{nested_section}{cq_section}
 {feedback_section}
 {existing_pred_section}
 ### EXISTING MAPPINGS (subjects, types, predicates, and current links):

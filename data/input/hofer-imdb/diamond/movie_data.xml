@@ -1,0 +1,72 @@
+<?xml version='1.0' encoding='utf-8'?>
+<movies>
+  <movie id="tt0167423">
+    <primaryTitle>Diamonds</primaryTitle>
+    <originalTitle>Diamonds</originalTitle>
+    <startYear>1999</startYear>
+    <runtimeMinutes>91</runtimeMinutes>
+    <isAdult>false</isAdult>
+    <titleType>movie</titleType>
+    <genre>Comedy</genre>
+    <genre>Mystery</genre>
+    <credit ordering="1" category="actor">
+      <person id="nm0000018">
+        <primaryName>Kirk Douglas</primaryName>
+        <birthYear>1916</birthYear>
+        <deathYear>2020</deathYear>
+      </person>
+    </credit>
+    <credit ordering="2" category="actress">
+      <person id="nm0000002">
+        <primaryName>Lauren Bacall</primaryName>
+        <birthYear>1924</birthYear>
+        <deathYear>2014</deathYear>
+      </person>
+    </credit>
+    <credit ordering="3" category="actor">
+      <person id="nm0000101">
+        <primaryName>Dan Aykroyd</primaryName>
+        <birthYear>1952</birthYear>
+      </person>
+    </credit>
+    <credit ordering="4" category="actor">
+      <person id="nm0021607">
+        <primaryName>Corbin Allred</primaryName>
+        <birthYear>1979</birthYear>
+      </person>
+    </credit>
+    <credit ordering="5" category="director">
+      <person id="nm0038875">
+        <primaryName>John Asher</primaryName>
+        <birthYear>1971</birthYear>
+      </person>
+    </credit>
+    <credit ordering="6" category="writer">
+      <person id="nm0441631">
+        <primaryName>Allan Aaron Katz</primaryName>
+      </person>
+    </credit>
+    <credit ordering="7" category="producer">
+      <person id="nm4500812">
+        <primaryName>Patricia Green</primaryName>
+      </person>
+    </credit>
+    <credit ordering="8" category="composer">
+      <person id="nm0006107">
+        <primaryName>Joel Goldsmith</primaryName>
+        <birthYear>1957</birthYear>
+        <deathYear>2012</deathYear>
+      </person>
+    </credit>
+    <credit ordering="9" category="cinematographer">
+      <person id="nm0254580">
+        <primaryName>Paul Elliott</primaryName>
+      </person>
+    </credit>
+    <credit ordering="10" category="editor">
+      <person id="nm0002706">
+        <primaryName>David L. Bertman</primaryName>
+      </person>
+    </credit>
+  </movie>
+</movies>

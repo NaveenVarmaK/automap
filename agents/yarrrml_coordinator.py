@@ -522,12 +522,21 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
         with open(os.path.join(debug_dir, f"attempt_{attempt_num}_after_links.yaml"), "w") as f:
             f.write(final_yarrrml)
 
-    # ── Step 5: Normalise CSV source paths ────────────────────────
-    final_yarrrml = re.sub(
-        r'(-\s*)\[?[^\n]*?' + re.escape(csv_name) + r'~csv[^\n]*',
-        r'\g<1>[' + csv_source + ']',
-        final_yarrrml,
-    )
+    # ── Step 5: Normalise source paths ────────────────────────────
+    from tools.source_profiler import is_nested, profile_from_state, resolve_mapping_sources
+    _profile = profile_from_state(state) if is_nested(state) else None
+    if _profile:
+        # JSON / XML: give every mapping the canonical source (normalised file + iterator) of the
+        # logical source its $(field) references belong to.
+        final_yarrrml, _src_notes = resolve_mapping_sources(final_yarrrml, _profile)
+        for _n in _src_notes:
+            print(f"    [Coordinator] Source: {_n}")
+    else:
+        final_yarrrml = re.sub(
+            r'(-\s*)\[?[^\n]*?' + re.escape(csv_name) + r'~csv[^\n]*',
+            r'\g<1>[' + csv_source + ']',
+            final_yarrrml,
+        )
 
     # ── Step 6: Reconcile prefixes ────────────────────────────────
     # 6a. Normalise well-known prefix URIs (e.g. https://schema.org/ → http://schema.org/)
@@ -545,12 +554,15 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
     # This causes Morph-KGC to fail with "column not found".
     # Restore them deterministically using the actual CSV headers.
     from agents.refiner_agent import build_column_alias_map, restore_column_names, _fix_predicate_separator_typo, _fix_yaml_breaking_predicates, _fix_unprefixed_predicates
-    try:
-        import pandas as _pd
-        _df_headers = _pd.read_csv(csv_path, nrows=0)
-        _csv_cols = set(_df_headers.columns)
-    except Exception:
-        _csv_cols = set()
+    if _profile:
+        _csv_cols = set(_profile.columns) | set(_profile.link_fields)
+    else:
+        try:
+            import pandas as _pd
+            _df_headers = _pd.read_csv(csv_path, nrows=0)
+            _csv_cols = set(_df_headers.columns)
+        except Exception:
+            _csv_cols = set()
 
     _alias_map = build_column_alias_map(_csv_cols)
     if _alias_map:

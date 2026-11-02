@@ -102,7 +102,18 @@ def call_schema_alignment_agent(state: dict) -> dict:
         kw in feedback for kw in ("APPROVED", "PASSED")
     )
 
-    if not is_retry:
+    # JSON / XML input: the column-name heuristic planner knows nothing about logical
+    # sources, so the LLM plans with the source structure instead.
+    from tools.source_profiler import is_nested, profile_from_state, nested_mapping_guide
+    nested = is_nested(state)
+    nested_block = ""
+    if nested:
+        nested_block = (f"{schema.get('raw', {}).get('structure', '')}\n\n"
+                        f"{nested_mapping_guide(profile_from_state(state))}\n"
+                        f"Every ENTITY in your plan MUST name the SOURCE it iterates over, and only use that "
+                        f"source's fields (plus its link fields).\n")
+
+    if not is_retry and not nested:
         try:
             from agents.ontology_entity_planner import build_deterministic_entity_plan
             plan_text, multi_node = build_deterministic_entity_plan(
@@ -362,7 +373,7 @@ ENTITY: <MetadataMappingName>  (if metadata property exists)
 **Ontology (truncated):**
 {ontology_trimmed}
 
-**CSV Columns:** {columns}
+{nested_block if nested else f"**CSV Columns:** {columns}"}
 
 **Base URI:** {base_uri}
 {obj_prop_section}{cq_section_trimmed}
@@ -375,9 +386,9 @@ Produce the Functional Entity Plan now.
 **Ontology:**
 {ontology}
 
-**CSV Columns:** {columns}
+{nested_block if nested else f"""**CSV Columns:** {columns}
 **Columns with ALL unique values (safe as URI keys):** {unique_cols if unique_cols else 'NONE — consider using a composite key or row index'}
-**CSV Sample Data:** {sample}
+**CSV Sample Data:** {sample}"""}
 
 **Schema Analysis (from previous agent):**
 {analysis}
@@ -408,6 +419,8 @@ Produce the Functional Entity Plan now.
     # Determine if multi-node was detected (case-insensitive)
     import re
     multi_node = bool(re.search(r'multi[_\s-]*node\s*:\s*true', plan_text, re.IGNORECASE))
+    if nested and len((state.get("input_profile") or {}).get("sources", [])) > 1:
+        multi_node = True  # several logical sources always means several mappings
 
     return {
         "entity_plan": plan_text,

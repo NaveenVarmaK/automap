@@ -134,10 +134,11 @@ Do NOT reference any class or predicate that is NOT listed here.
 {chr(10).join(plan_lines[:40])}
 """
 
-    human_prompt = f"""### CSV SCHEMA
-Columns: {columns}
-Sample values:
-{sample_rows}
+    structure = raw_schema.get("structure") if isinstance(raw_schema, dict) else None
+    schema_block = (f"### INPUT SCHEMA (nested {raw_schema.get('input_format', '').upper()} — logical sources)\n{structure[:4000]}"
+                    if structure else
+                    f"### CSV SCHEMA\nColumns: {columns}\nSample values:\n{sample_rows}")
+    human_prompt = f"""{schema_block}
 Schema analysis: {schema_analysis[:500]}
 {entity_plan_block}
 ### ONTOLOGY CONTEXT (for background only — use entity plan above for type names)
