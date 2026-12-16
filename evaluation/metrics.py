@@ -5,7 +5,14 @@ Three levels of evaluation metrics for the Agentic RML Pipeline.
 
 Level 1 – Pipeline Success Metrics   (automated, zero-cost)
 Level 2 – Gold-Standard KG Comparison (triple-level Precision / Recall / F1)
-Level 3 – Column Coverage & Structural Completeness
+          PRIMARY: canonical triple F1 (L2_canon_*), via one-to-one entity alignment (evaluation/kg_compare.py);
+          also strict F1, the legacy normalised F1 and a false-match analysis of the latter
+Level 3 – Column Coverage & Structural Completeness (+ correct-placement coverage when a gold KG is given)
+Level 4 – CQ validation coverage (internal feedback signal; not an evaluation metric)
+Level 5 – Query-answer P/R/F1 on held-out test queries generated from the gold KG (evaluation/test_queries.py);
+          runs whenever a test-queries file is given
+
+All definitions: docs/EVALUATION_METRICS.md
 
 Usage:
     from evaluation.metrics import evaluate
@@ -156,6 +163,7 @@ def evaluate(
     pipeline_result: dict[str, Any],
     gold_kg_path: str | None = None,
     elapsed_time: float | None = None,
+    test_queries_path: str | None = None,
 ) -> dict[str, Any]:
     """Run the requested evaluation levels and return a merged metrics dict.
 
@@ -179,17 +187,147 @@ def evaluate(
     dict  –  flat dictionary of all computed metrics.
     """
     metrics: dict[str, Any] = {}
+    ctx = _comparison_context(pipeline_result, gold_kg_path) \
+        if (2 in levels or 3 in levels or test_queries_path) else None
 
     if 1 in levels:
         metrics.update(level1_pipeline_metrics(pipeline_result, elapsed_time))
     if 2 in levels:
         metrics.update(level2_gold_comparison(pipeline_result, gold_kg_path))
+        metrics.update(level2_canonical_comparison(ctx))
+        metrics.update(level2_vocabulary(pipeline_result, ctx))
+        metrics.update(level2_ontology_context(pipeline_result, ctx))
     if 3 in levels:
         metrics.update(level3_column_coverage(pipeline_result))
+        metrics.update(level3_placement_coverage(pipeline_result, ctx))
 
     # Always compute CQ coverage when sparql_validation_results are present
     metrics.update(level4_cq_coverage(pipeline_result))
 
+    if test_queries_path:
+        metrics.update(level5_query_answers(pipeline_result, gold_kg_path, test_queries_path, ctx))
+
+    return metrics
+
+
+# ────────────────────────────────────────────────────────────────────
+# Shared context for the alignment-based metrics (levels 2, 3, 5)
+# ────────────────────────────────────────────────────────────────────
+
+def _comparison_context(result: dict[str, Any], gold_kg_path: str | None) -> dict | None:
+    """Parse both graphs and align entities once; None when the comparison is impossible."""
+    rdf_path = result.get("rdf_output", "")
+    if not gold_kg_path or not os.path.isfile(gold_kg_path) or not rdf_path or not os.path.isfile(rdf_path):
+        return None
+    from evaluation import kg_compare as kc
+    try:
+        gen, gold = kc.load_graph(rdf_path), kc.load_graph(gold_kg_path)
+    except Exception:
+        return None
+    source = result.get("csv_path")
+    profile = result.get("input_profile") if result.get("input_format", "csv") != "csv" else None
+    try:
+        records = kc.record_index(source, profile)
+    except Exception:
+        records = None
+    return {"gen": gen, "gold": gold, "source": source,
+            "alignment": kc.align_entities(gen, gold, kc.source_values(source), records)}
+
+
+def level2_canonical_comparison(ctx: dict | None) -> dict[str, Any]:
+    """PRIMARY metric (canonical triple F1) + strict F1 + false-match analysis of the normalised metric."""
+    if not ctx:
+        return {"L2_canon_skipped": True}
+    from evaluation import kg_compare as kc
+    al = ctx["alignment"]
+    out: dict[str, Any] = {"L2_canon_skipped": False}
+    out.update(kc.strict_comparison(ctx["gen"], ctx["gold"], al.gen_base, al.gold_base))
+    canon, cg, cd = kc.canonical_comparison(ctx["gen"], ctx["gold"], al)
+    out.update(canon)
+    out.update(kc.false_match_analysis(ctx["gen"], ctx["gold"], cg, cd, _normalize_triple))
+    return out
+
+
+def level2_vocabulary(result: dict[str, Any], ctx: dict | None) -> dict[str, Any]:
+    """Hallucinated-term rate: classes / predicates of the generated KG checked against the ontology
+    (tools/vocab_check.py). Needs no gold KG."""
+    rdf_path, onto = result.get("rdf_output", ""), result.get("ontology_path")
+    if not rdf_path or not os.path.isfile(rdf_path) or not onto or not os.path.isfile(onto):
+        return {"L2_vocab_skipped": True}
+    from tools.vocab_check import kg_vocabulary_stats
+    if ctx:
+        gen, local = ctx["gen"], {ctx["alignment"].gen_base}
+    else:
+        from evaluation.kg_compare import load_graph
+        gen, local = load_graph(rdf_path), set()
+    return kg_vocabulary_stats(gen, onto, local | {result.get("base_uri") or ""})
+
+
+def level2_ontology_context(result: dict[str, Any], ctx: dict | None) -> dict[str, Any]:
+    """Was the vocabulary the gold mapping needs visible to the model? (tools/ontology_context.py)
+
+    L2_ontoctx_used     : the compact / retrieved ontology context replaced truncated text in this run
+    L2_ontoctx_recall   : share of the gold KG's classes + predicates that the ontology knows and that were shown
+                          (union over all prompts of the run); 1.0 means nothing the gold needs was hidden
+    """
+    import json as _json
+    run_dir = result.get("run_dir")
+    path = os.path.join(run_dir, "ontology_context.jsonl") if run_dir else None
+    if not path or not os.path.isfile(path):
+        return {"L2_ontoctx_used": False}
+    recs = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                recs.append(_json.loads(line))
+            except ValueError:
+                pass
+    out: dict[str, Any] = {"L2_ontoctx_used": bool(recs),
+                           "L2_ontoctx_how": sorted({r.get("how") for r in recs}),
+                           "L2_ontoctx_purposes": sorted({r.get("purpose") for r in recs}),
+                           "L2_ontoctx_raw_coverage_min": min((r.get("raw_coverage", 1) for r in recs), default=None)}
+    if ctx and recs and result.get("ontology_path"):
+        from tools.vocab_check import load_vocabulary
+        v = load_vocabulary(result["ontology_path"])
+        if v is not None:
+            known = v.declared() | {str(o) for g_ in [v.graph] if g_ is not None for o in g_.objects()
+                                    if isinstance(o, URIRef)}
+            gold_terms = {str(p) for _, p, _ in ctx["gold"] if p != RDF.type} | \
+                         {str(o) for _, p, o in ctx["gold"] if p == RDF.type}
+            need = {t for t in gold_terms if t in known}
+            shown = set().union(*(set(r.get("shown", [])) for r in recs))
+            out["L2_ontoctx_gold_terms"] = len(need)
+            out["L2_ontoctx_recall"] = round(len(need & shown) / len(need), 4) if need else None
+            out["L2_ontoctx_missing"] = sorted(t.rsplit("#", 1)[-1].rsplit("/", 1)[-1] for t in need - shown)[:15]
+    return out
+
+
+def level3_placement_coverage(result: dict[str, Any], ctx: dict | None) -> dict[str, Any]:
+    """Columns placed on the gold KG's (class, predicate); needs the gold KG."""
+    if not ctx:
+        return {"L3_placement_skipped": True, "L3_placement_skip_reason": "no gold KG"}
+    from evaluation import kg_compare as kc
+    profile = result.get("input_profile") if result.get("input_format", "csv") != "csv" else None
+    records = kc.source_records(ctx["source"], profile)
+    return kc.placement_coverage(ctx["gen"], ctx["gold"], ctx["alignment"], records)
+
+
+def level5_query_answers(result: dict[str, Any], gold_kg_path: str | None, test_queries_path: str,
+                         ctx: dict | None) -> dict[str, Any]:
+    """Held-out query-answer P/R/F1. Per-query details go to <run_dir>/qa_results.json."""
+    if not ctx or not os.path.isfile(test_queries_path):
+        reason = "test queries file not found" if not os.path.isfile(test_queries_path) else "no gold / generated KG"
+        return {"L5_qa_skipped": True, "L5_qa_skip_reason": reason}
+    import json as _json
+    from evaluation import test_queries as tq
+    with open(test_queries_path, encoding="utf-8") as f:
+        doc = _json.load(f)
+    metrics, per = tq.score(doc, result["rdf_output"], gold_kg_path, ctx["source"], alignment=ctx["alignment"])
+    metrics["L5_qa_test_set"] = test_queries_path
+    run_dir = result.get("run_dir")
+    if run_dir and os.path.isdir(run_dir):
+        with open(os.path.join(run_dir, "qa_results.json"), "w", encoding="utf-8") as f:
+            _json.dump(per, f, indent=2, ensure_ascii=False)
     return metrics
 
 
@@ -429,7 +567,7 @@ def level3_column_coverage(
     csv_path = result.get("csv_path", "")
     yarrrml = result.get("yarrrml_output", "")
 
-    if not csv_path or not os.path.isfile(csv_path):
+    if not csv_path or not os.path.exists(csv_path.split(",")[0].strip()):
         return {"L3_skipped": True, "L3_skip_reason": "csv_path missing"}
 
     nested_profile = result.get("input_profile") if result.get("input_format", "csv") != "csv" else None
@@ -559,7 +697,33 @@ def print_metrics(metrics: dict[str, Any], levels: list[int]) -> None:
         if metrics.get("L2_skipped"):
             print(f"  [WARN] Skipped -- {metrics.get('L2_skip_reason', 'unknown')}")
         else:
-            print("\n  ▸ Normalised Triple Match (subject URIs -> row IDs,"
+            if not metrics.get("L2_canon_skipped", True):
+                print("\n  ▸ Canonical Triple Match  [PRIMARY] (entities aligned one-to-one by source key values)")
+                _print_kv("Precision", metrics.get("L2_canon_precision"))
+                _print_kv("Recall", metrics.get("L2_canon_recall"))
+                _print_kv("F1", metrics.get("L2_canon_f1"))
+                _print_kv("F1 by kind (type / literal / link)",
+                          f"{metrics.get('L2_canon_type_f1')} / {metrics.get('L2_canon_literal_f1')} / "
+                          f"{metrics.get('L2_canon_link_f1')}")
+                _print_kv("Entities aligned (gen / gold)",
+                          f"{metrics.get('L2_align_aligned')} of {metrics.get('L2_align_gen_entities')} / "
+                          f"{metrics.get('L2_align_gold_entities')}")
+                if metrics.get("L2_align_warning"):
+                    print(f"  [WARN] Entity alignment: {metrics['L2_align_warning']}")
+                _print_kv("Strict triple F1 (exact terms, base aligned)", metrics.get("L2_strict_f1"))
+                if metrics.get("L2_gen_invalid_lexical"):
+                    _print_kv("Invalid literal lexical forms", f"{metrics['L2_gen_invalid_lexical']}  e.g. "
+                              + "; ".join(metrics.get("L2_gen_invalid_lexical_examples", [])[:2]))
+                if metrics.get("L2_vocab_skipped") is False:
+                    _print_kv("Ontology terms (declared / invented / misused / local / external)",
+                              f"{metrics.get('L2_vocab_declared')} / {metrics.get('L2_vocab_hallucinated')} / "
+                              f"{metrics.get('L2_vocab_wrong_role') + metrics.get('L2_vocab_kind_mismatch')} / "
+                              f"{metrics.get('L2_vocab_local')} / {metrics.get('L2_vocab_external')}"
+                              f"  (hallucination rate {metrics.get('L2_vocab_hallucination_rate')})")
+                _print_kv("Normalised-metric false matches",
+                          f"{metrics.get('L2_fm_false_matches')} of {metrics.get('L2_fm_norm_tp_triples')} "
+                          f"(merged gen triples: {metrics.get('L2_fm_merged_gen_triples')})")
+            print("\n  ▸ Normalised Triple Match (legacy; subject URIs -> row IDs,"
                   " object URIs -> local names)")
             _print_kv("Precision", metrics.get("L2_norm_triple_precision"))
             _print_kv("Recall", metrics.get("L2_norm_triple_recall"))
@@ -613,6 +777,15 @@ def print_metrics(metrics: dict[str, Any], levels: list[int]) -> None:
             if missing_v:
                 _print_kv("Missing", ", ".join(missing_v))
 
+            if not metrics.get("L3_placement_skipped", True):
+                print("\n  ▸ Correct-Placement Coverage (right class + predicate, vs gold KG)")
+                _print_kv("Coverage", f"{metrics.get('L3_placement_coverage')}  "
+                          f"({len(metrics.get('L3_placement_correct', []))} of {metrics.get('L3_placement_applicable')} "
+                          f"determinable columns)")
+                for key, label in (("L3_placement_misplaced", "Misplaced"), ("L3_placement_missing", "Missing")):
+                    if metrics.get(key):
+                        _print_kv(label, ", ".join(metrics[key]))
+
     # ── LLM Configuration (if stamped into metrics) ─────────
     if metrics.get("llm_provider"):
         print("\n── LLM Configuration ──")
@@ -633,6 +806,19 @@ def print_metrics(metrics: dict[str, Any], levels: list[int]) -> None:
         if metrics.get("L4_cq_error", 0):
             _print_kv("Errors (SPARQL gen failed)", metrics.get("L4_cq_error"))
         _print_kv("Coverage", metrics.get("L4_cq_coverage"))
+
+    if metrics.get("L5_qa_skipped") is False:
+        print("\n── Level 5: Held-out Query Answers (generated from the gold KG) ──")
+        _print_kv("Queries", metrics.get("L5_qa_n"))
+        _print_kv("Precision / Recall / F1", f"{metrics.get('L5_qa_precision')} / {metrics.get('L5_qa_recall')} / "
+                  f"{metrics.get('L5_qa_f1')}")
+        _print_kv("Exact answer sets", metrics.get("L5_qa_exact"))
+        if metrics.get("L5_qa_literal_f1") is not None:
+            _print_kv("F1 with literal anchors (strict)", metrics.get("L5_qa_literal_f1"))
+        for t, f1 in (metrics.get("L5_qa_f1_by_template") or {}).items():
+            print(f"      {t:18s} F1 {f1}")
+    elif metrics.get("L5_qa_skip_reason"):
+        print(f"\n── Level 5 skipped: {metrics['L5_qa_skip_reason']}")
 
     print()
 

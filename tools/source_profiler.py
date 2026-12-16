@@ -37,8 +37,10 @@ as in YARRRML: JSON uses dotted paths (`customer.name`), XML uses XPath
 from __future__ import annotations
 
 import copy
+import glob
 import json
 import os
+import shutil
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
@@ -49,6 +51,8 @@ MAX_EXAMPLES = 3
 
 FORMAT_BY_EXT = {".csv": "csv", ".tsv": "csv", ".json": "json", ".xml": "xml"}
 REF_FORMULATION = {"csv": "csv", "json": "jsonpath", "xml": "xpath"}
+MULTI_CSV_EXT = (".csv", ".tsv", ".txt")   # files picked up from a multi-file input (GTFS uses .txt)
+FK_MIN_COVERAGE = 0.9                       # share of child values that must occur in the parent key
 
 
 @dataclass
@@ -71,6 +75,7 @@ class LogicalSource:
     parent: str | None = None
     stats: dict[str, dict] = field(default_factory=dict)
     sample: list[dict] = field(default_factory=list)
+    key_candidates: list[list[str]] = field(default_factory=list)   # unique (composite) keys; multi-CSV
 
     @property
     def unique_fields(self) -> list[str]:
@@ -95,6 +100,7 @@ class InputProfile:
     original_path: str
     sources: list[LogicalSource]
     renames: dict[str, dict[str, str]] = field(default_factory=dict)  # source -> {original: new}
+    foreign_keys: list[dict] = field(default_factory=list)  # multi-CSV: detected child -> parent key links
 
     @property
     def columns(self) -> list[str]:
@@ -111,11 +117,21 @@ class InputProfile:
         return out
 
     def source_of_field(self) -> dict[str, str]:
+        """field -> source. With several CSV files a name can live in more than one file; use
+        sources_of_field() when that matters."""
         return {f: s.id for s in self.sources for f in s.fields}
+
+    def sources_of_field(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for s in self.sources:
+            for f in s.fields:
+                out.setdefault(f, []).append(s.id)
+        return out
 
     def to_dict(self) -> dict:
         return {"format": self.format, "original_path": self.original_path,
-                "renames": self.renames, "sources": [asdict(s) for s in self.sources]}
+                "renames": self.renames, "sources": [asdict(s) for s in self.sources],
+                "foreign_keys": self.foreign_keys}
 
 
 # --------------------------------------------------------------------------- #
@@ -133,7 +149,36 @@ def yaml_flow_scalar(value) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def is_multi_input(path: str) -> bool:
+    """A folder, a glob pattern or a comma-separated list of files."""
+    p = str(path or "").strip()
+    return os.path.isdir(p) or "," in p or any(ch in p for ch in "*?[")
+
+
+def input_files(path: str) -> list[str]:
+    """The files of an input spec (a single file, a folder, a glob or a comma-separated list)."""
+    p = str(path or "").strip()
+    if os.path.isdir(p):
+        files = [os.path.join(p, f) for f in sorted(os.listdir(p))
+                 if f.lower().endswith(MULTI_CSV_EXT) and os.path.isfile(os.path.join(p, f))]
+    elif "," in p:
+        files = [x.strip() for x in p.split(",") if x.strip()]
+    elif any(ch in p for ch in "*?["):
+        files = sorted(glob.glob(p))
+    else:
+        files = [p]
+    return files
+
+
 def detect_format(path: str) -> str:
+    if is_multi_input(path):
+        files = input_files(path)
+        if not files:
+            raise ValueError(f"No CSV/TSV/TXT files found in '{path}'")
+        bad = [f for f in files if not f.lower().endswith(MULTI_CSV_EXT)]
+        if bad:
+            raise ValueError(f"Multi-file input supports CSV/TSV/TXT only; got {bad}")
+        return "multicsv"
     fmt = FORMAT_BY_EXT.get(os.path.splitext(path)[1].lower())
     if not fmt:
         raise ValueError(f"Unsupported input format '{os.path.splitext(path)[1]}' "
@@ -210,6 +255,165 @@ def _profile_csv(path: str) -> InputProfile:
                         stats=stats,
                         sample=pd.read_csv(path, sep=sep, nrows=SAMPLE_RECORDS).to_dict(orient="records"))
     return InputProfile("csv", path, [src])
+
+
+# --------------------------------------------------------------------------- #
+# Several CSV files (one logical source per file)
+# --------------------------------------------------------------------------- #
+
+def _value_type(values) -> str:
+    import pandas as pd
+    nums = pd.to_numeric(values, errors="coerce")
+    if len(values) and nums.notna().all():
+        return "integer" if (nums % 1 == 0).all() else "decimal"
+    return "string"
+
+
+_ID_LIKE = re.compile(r"((^|_)(id|code|key|ref|no|nr|num|number)$)|(^|_)parent|(^|_)fk(_|$)|id$", re.I)
+_SEQUENCE_LIKE = re.compile(r"seq|sequence|order|index|position|rank|number|nr$|no$", re.I)
+_TEMPORAL_LIKE = re.compile(r"date|time|year|day|start|end", re.I)
+
+
+def _key_preference(col: str) -> int:
+    """Lower is better: identifier-like, then sequence-like, then date/time-like names, then the rest."""
+    if _ID_LIKE.search(col):
+        return 0
+    if _SEQUENCE_LIKE.search(col):
+        return 1
+    return 2 if _TEMPORAL_LIKE.search(col) else 3
+
+
+def _composite_keys(df, columns: list[str], max_cols: int = 12, max_keys: int = 2) -> list[list[str]]:
+    """Unique column pairs (only searched when a file has no single-column key), preferring
+    identifier-like + ordinal-like combinations such as (trip_id, stop_sequence)."""
+    ordered = sorted(columns, key=lambda c: (_key_preference(c), columns.index(c)))
+    cands = [c for c in ordered[:max_cols] if df[c].nunique() > 1]
+    keys = []
+    for i, a in enumerate(cands):
+        for b in cands[i + 1:]:
+            if not df.duplicated(subset=[a, b]).any():
+                keys.append([a, b])
+                if len(keys) >= max_keys:
+                    return keys
+    return keys
+
+
+def _singular(word: str) -> str:
+    w = word.lower()
+    return w[:-3] + "y" if w.endswith("ies") else w[:-1] if w.endswith("s") and not w.endswith("ss") else w
+
+
+def _fk_name_match(child_field: str, parent_key: str, parent_id: str) -> bool:
+    c, k, sing = child_field.lower(), parent_key.lower(), _singular(parent_id)
+    if c == k or (len(k) >= 3 and c.endswith("_" + k)):
+        return True
+    if k in ("id", "code", "key", "no", "nr") and c in (f"{sing}_{k}", f"{sing}{k}"):
+        return True
+    return False
+
+
+def _trivial_values(vals: set) -> bool:
+    """Small integers (flags, enums, counters) match almost anything: not evidence of a foreign key."""
+    return all(v.isdigit() and int(v) < 1000 for v in vals)
+
+
+def _detect_foreign_keys(sources: list[LogicalSource], valsets: dict) -> list[dict]:
+    """child.field -> parent.key where (nearly) all child values occur in the parent key column.
+
+    Parent keys: unique columns, plus the leading column of a composite key (a *grouping* key such as
+    shapes.shape_id, where one shape spans many rows). Grouping keys only accept name matches.
+
+    * name match (route_id -> route_id, routes.id <- route_id): >= FK_MIN_COVERAGE of the child's distinct values.
+    * values only ("possible" foreign key): complete inclusion, non-trivial values (not small integers), an
+      identifier-like child name (..._id, ...code, parent...), and no other file has a column of that exact name
+      (then the name-based match decides). This finds self-references such as parent_station -> stop_id.
+    """
+    names_by_source = {s.id: set(s.fields) for s in sources}
+    found: dict[tuple, dict] = {}
+    for parent in sources:
+        keys = [(k, True) for k in parent.unique_fields]
+        keys += [(kc[0], False) for kc in parent.key_candidates if len(kc) > 1 and kc[0] not in parent.unique_fields]
+        for pk, unique in keys:
+            pvals = valsets.get((parent.id, pk)) or set()
+            if not pvals:
+                continue
+            for child in sources:
+                for f in child.fields:
+                    if child.id == parent.id and f == pk:
+                        continue
+                    cvals = valsets.get((child.id, f)) or set()
+                    if not cvals:
+                        continue
+                    if not unique and f in child.unique_fields:
+                        continue  # a unique column "pointing" at a grouping column: the direction is reversed
+                    name = _fk_name_match(f, pk, parent.id)
+                    if not name:
+                        # values-only guesses need a real parent key (>= 2 values), not a one-row table
+                        if (not unique or len(pvals) < 2 or len(cvals) < 3 or _trivial_values(cvals)
+                                or not _ID_LIKE.search(f)):
+                            continue
+                        if any(f in cols for sid, cols in names_by_source.items() if sid != child.id):
+                            continue
+                    cov = len(cvals & pvals) / len(cvals)
+                    if cov < (FK_MIN_COVERAGE if name else 1.0):
+                        continue
+                    cand = {"child": child.id, "child_field": f, "parent": parent.id, "parent_field": pk,
+                            "coverage": round(cov, 3), "name_match": name, "parent_key_unique": unique}
+                    key = (child.id, f)
+                    best = found.get(key)
+                    rank = (name, unique, cov, -len(pvals))
+                    if best is None or rank > (best["name_match"], best["parent_key_unique"], best["coverage"], -best["_n"]):
+                        found[key] = {**cand, "_n": len(pvals)}
+    return [{k: v for k, v in fk.items() if k != "_n"} for fk in sorted(found.values(), key=lambda d: (d["child"], d["child_field"]))]
+
+
+def _profile_multi_csv(spec: str, out_dir: str, max_rows: int | None = None) -> InputProfile:
+    """One logical source per CSV/TSV/TXT file, plus key candidates and detected foreign keys.
+
+    .txt files (e.g. GTFS) are copied to <out_dir>/<name>.csv so the mapping engine reads them as CSV.
+    """
+    import pandas as pd
+    sources: list[LogicalSource] = []
+    valsets: dict[tuple, set] = {}
+    taken: set[str] = set()
+    skipped = []
+    for path in input_files(spec):
+        ext = os.path.splitext(path)[1].lower()
+        sep = "\t" if ext == ".tsv" else ","
+        try:
+            df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, nrows=max_rows)
+        except Exception as exc:
+            skipped.append(f"{os.path.basename(path)} ({type(exc).__name__})")
+            continue
+        if df.shape[1] < 2 and ext == ".txt":
+            skipped.append(f"{os.path.basename(path)} (not tabular)")
+            continue
+        sid = _unique_name(sanitize_key(os.path.splitext(os.path.basename(path))[0].lower()), taken)
+        engine_path = path
+        if ext == ".txt":
+            os.makedirs(out_dir, exist_ok=True)
+            engine_path = os.path.join(out_dir, f"{sid}.csv")
+            shutil.copyfile(path, engine_path)
+        columns = [str(c) for c in df.columns]
+        stats = {}
+        for c in columns:
+            col = df[c].str.strip()
+            non_empty = col[col != ""]
+            stats[c] = asdict(FieldStats(int(len(non_empty)), int(non_empty.nunique()),
+                                         [_value_type(non_empty) if len(non_empty) else "?"],
+                                         [str(v)[:60] for v in non_empty.unique()[:MAX_EXAMPLES]]))
+            valsets[(sid, c)] = set(non_empty.unique())
+        src = LogicalSource(id=sid, format="csv", path=engine_path, iterator=None, fields=columns, link_fields=[],
+                            records=len(df), stats=stats,
+                            sample=df.head(SAMPLE_RECORDS).to_dict(orient="records"))
+        uniq = sorted(src.unique_fields, key=lambda c: (_key_preference(c), columns.index(c)))
+        src.key_candidates = [[f] for f in uniq] or _composite_keys(df, columns)
+        sources.append(src)
+    if not sources:
+        raise ValueError(f"No readable CSV files in '{spec}' (skipped: {skipped})")
+    if skipped:
+        print(f"  [Schema] Skipped: {', '.join(skipped)}")
+    return InputProfile("multicsv", spec, sources, foreign_keys=_detect_foreign_keys(sources, valsets))
 
 
 # --------------------------------------------------------------------------- #
@@ -611,6 +815,8 @@ def _normalised_path(path: str, out_dir: str) -> str:
 def profile_input(path: str, out_dir: str = "data/output/debug") -> InputProfile:
     """Profile an input file. JSON/XML also get a normalised copy written to `out_dir`."""
     fmt = detect_format(path)
+    if fmt == "multicsv":
+        return _profile_multi_csv(path, out_dir)
     if fmt == "csv":
         return _profile_csv(path)
     if fmt == "json":
@@ -620,7 +826,7 @@ def profile_input(path: str, out_dir: str = "data/output/debug") -> InputProfile
 
 def profile_from_dict(d: dict) -> InputProfile:
     return InputProfile(d["format"], d["original_path"], [LogicalSource(**s) for s in d["sources"]],
-                        d.get("renames", {}))
+                        d.get("renames", {}), d.get("foreign_keys", []))
 
 
 def profile_from_state(state: dict) -> InputProfile | None:
@@ -629,13 +835,14 @@ def profile_from_state(state: dict) -> InputProfile | None:
 
 
 def is_nested(state: dict) -> bool:
-    """True for JSON/XML inputs (CSV keeps every legacy code path unchanged)."""
+    """True for multi-source inputs: JSON / XML and several CSV files (a single CSV keeps every legacy
+    code path unchanged)."""
     return (state.get("input_format") or "csv") != "csv"
 
 
 def structure_text(profile: InputProfile, max_fields: int = 60) -> str:
     """Compact, LLM-facing description of the sources (used instead of 'columns + sample')."""
-    kind = {"json": "JSON", "xml": "XML", "csv": "CSV"}[profile.format]
+    kind = {"json": "JSON", "xml": "XML", "csv": "CSV", "multicsv": "Multi-file CSV"}[profile.format]
     lines = [f"{kind} input '{os.path.basename(profile.original_path)}' — {len(profile.sources)} logical source(s):"]
     for s in profile.sources:
         lines.append("")
@@ -656,6 +863,17 @@ def structure_text(profile: InputProfile, max_fields: int = 60) -> str:
         if s.link_fields:
             lines.append(f"  link fields (injected; use only to build IRIs/links): "
                          + ", ".join(f"$({f})" for f in s.link_fields[:20]))
+        if profile.format == "multicsv" and not s.unique_fields:
+            keys = " or ".join("/".join(f"$({k})" for k in kc) for kc in s.key_candidates)
+            lines.append(f"  no single-column key; unique combination: {keys or 'none found'}")
+    if profile.foreign_keys:
+        lines.append("")
+        lines.append("FOREIGN KEYS (detected from the data: values of the left column occur in the right key column):")
+        for fk in profile.foreign_keys:
+            kind = "" if fk["name_match"] else ", POSSIBLE: matched by values only — use only if the names make sense"
+            group = "" if fk.get("parent_key_unique", True) else f", {fk['parent']}.{fk['parent_field']} groups several rows"
+            lines.append(f"  - {fk['child']}.{fk['child_field']} -> {fk['parent']}.{fk['parent_field']} "
+                         f"({fk['coverage']:.0%} of values{group}{kind})")
     if profile.renames:
         lines.append("")
         lines.append("Renamed fields (to keep names unique across sources): "
@@ -676,6 +894,7 @@ def schema_raw(profile: InputProfile) -> dict:
         "empty_columns": [f for s in profile.sources for f in s.fields if not s.stats.get(f, {}).get("present")],
         "link_fields": profile.link_fields,
         "input_format": profile.format,
+        "foreign_keys": profile.foreign_keys,
         "structure": structure_text(profile),
     }
 
@@ -689,11 +908,20 @@ _REF = re.compile(r"\$\(([^)]+)\)")
 
 def _choose_source(profile: InputProfile, refs: list[str], hint: str) -> LogicalSource:
     best, best_score = profile.sources[0], (-1, -1, -1)
+    multi = profile.format == "multicsv"
     for i, s in enumerate(profile.sources):
         own = sum(1 for r in refs if r in s.fields)
         link = sum(1 for r in refs if r in s.link_fields)
-        named = 1 if hint and (s.iterator and s.iterator in hint or re.search(rf"\b{re.escape(s.id)}\b", hint)) else 0
-        score = (own, named, link)
+        if multi:
+            # several CSV files share column names (route_id, id): the file the mapping names wins,
+            # and a wrong reference is then reported by foreign_reference_errors instead of guessed away
+            fname = os.path.splitext(os.path.basename(s.path))[0]
+            named = 1 if hint and (re.search(rf"\b{re.escape(s.id)}\b", hint, re.I)
+                                   or re.search(rf"\b{re.escape(fname)}\b", hint, re.I)) else 0
+            score = (named, own, link)
+        else:
+            named = 1 if hint and (s.iterator and s.iterator in hint or re.search(rf"\b{re.escape(s.id)}\b", hint)) else 0
+            score = (own, named, link)
         if score > best_score:
             best, best_score = s, score
     return best
@@ -795,15 +1023,15 @@ def foreign_reference_errors(mappings: dict, profile: InputProfile | None) -> li
     if not profile or len(profile.sources) < 2:
         return []
     by_id = {s.id: s for s in profile.sources}
-    owner = profile.source_of_field()
+    owners = profile.sources_of_field()
     errors = []
     for name, sid in mapping_source_ids(mappings, profile).items():
         src = by_id[sid]
         refs = set(_REF.findall(json.dumps(mappings.get(name), ensure_ascii=False)))
         bad = sorted(r for r in refs if r not in src.fields and r not in src.link_fields)
         if bad:
-            hints = ", ".join(f"$({r}) belongs to source '{owner[r]}'" if r in owner else f"$({r}) does not exist"
-                              for r in bad)
+            hints = ", ".join(f"$({r}) belongs to source " + " / ".join(f"'{o}'" for o in owners[r])
+                              if r in owners else f"$({r}) does not exist" for r in bad)
             errors.append(f"FOREIGN FIELD REFERENCE — mapping '{name}' iterates over source '{sid}' "
                           f"but references fields it cannot see: {hints}. Move those po entries to a mapping "
                           f"on the right source, or use the injected parent fields (e.g. $(_{src.parent}.<field>))."
@@ -811,6 +1039,88 @@ def foreign_reference_errors(mappings: dict, profile: InputProfile | None) -> li
                           f"FOREIGN FIELD REFERENCE — mapping '{name}' iterates over source '{sid}' "
                           f"but references fields it cannot see: {hints}. Move those po entries to a mapping "
                           f"on the right source.")
+    return errors
+
+
+# --------------------------------------------------------------------------- #
+# Multi-CSV link check: do cross-file links point to entities that exist?
+# --------------------------------------------------------------------------- #
+
+_TEMPLATE_VAR = re.compile(r"\$\(([^)]+)\)")
+
+
+def _template_shape(t: str) -> str:
+    t = str(t).strip().strip('"').replace("~iri", "")
+    if ":" in t and not t.startswith(("http://", "https://")):
+        t = t.split(":", 1)[1]
+    return _TEMPLATE_VAR.sub("{}", t)
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=256)
+def _column_values(path: str, col: str) -> frozenset:
+    import pandas as pd
+    try:
+        sep = "\t" if path.lower().endswith(".tsv") else ","
+        vals = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, usecols=[col])[col].str.strip()
+        return frozenset(v for v in vals.unique() if v != "")
+    except Exception:
+        return frozenset()
+
+
+def link_key_errors(mappings: dict, profile: InputProfile | None, min_overlap: float = 0.5) -> list[str]:
+    """Multi-CSV: a link [p, ex:Route/$(x)~iri] on file A matches a mapping whose subject is ex:Route/$(y) on
+    file B. Most values of A.x must occur among B.y, otherwise the links point to entities nobody creates."""
+    if not profile or profile.format != "multicsv" or not isinstance(mappings, dict):
+        return []
+    by_id = {s.id: s for s in profile.sources}
+    src_of = mapping_source_ids(mappings, profile)
+    subjects: dict[str, list] = {}
+    for name, m in mappings.items():
+        if isinstance(m, dict) and src_of.get(name) and _TEMPLATE_VAR.search(str(m.get("s", ""))):
+            subjects.setdefault(_template_shape(m["s"]), []).append(
+                (name, src_of[name], _TEMPLATE_VAR.findall(str(m["s"]))))
+    errors, seen = [], set()
+    for name, m in mappings.items():
+        sid = src_of.get(name)
+        if not isinstance(m, dict) or not sid:
+            continue
+        for e in m.get("po") or []:
+            if not (isinstance(e, list) and len(e) == 2 and isinstance(e[1], str)):
+                continue
+            ovars = _TEMPLATE_VAR.findall(e[1])
+            targets = [t for t in subjects.get(_template_shape(e[1]), []) if ovars]
+            if not targets:
+                continue
+            best, best_t = -1.0, None
+            for tname, tsid, tvars in targets:
+                if len(tvars) != len(ovars):
+                    continue
+                fracs = []
+                for cv, tv in zip(ovars, tvars):
+                    cvals = _column_values(by_id[sid].path, cv) if cv in by_id[sid].fields else frozenset()
+                    tvals = _column_values(by_id[tsid].path, tv) if tv in by_id[tsid].fields else frozenset()
+                    fracs.append(len(cvals & tvals) / len(cvals) if cvals else 1.0)
+                frac = min(fracs) if fracs else 0.0
+                if frac > best:
+                    best, best_t = frac, (tname, tsid, tvars)
+            if best_t is None or best >= min_overlap:
+                continue
+            key = (name, str(e[0]), e[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            tname, tsid, tvars = best_t
+            fks = [f"{fk['child']}.{fk['child_field']}" for fk in profile.foreign_keys
+                   if fk["child"] == sid and fk["parent"] == tsid and fk["parent_field"] in tvars]
+            errors.append(
+                f"LINK KEY MISMATCH — mapping '{name}' (file {sid}) links with [{e[0]}, {e[1]}], but '{tname}' "
+                f"(file {tsid}) builds those IRIs from {', '.join(f'$({v})' for v in tvars)}: only {best:.0%} of the "
+                f"values match, so the links point to entities that do not exist. "
+                + (f"Use the foreign-key column {' or '.join(fks)} instead." if fks else
+                   "Use a column of this file whose values are the target's key values (see FOREIGN KEYS)."))
     return errors
 
 
@@ -927,10 +1237,74 @@ def repair_nested_references(data: dict, profile: InputProfile | None) -> list[s
     return fixes
 
 
+def _class_name(source_id: str) -> str:
+    return "".join(p.capitalize() for p in _singular(source_id).split("_")) or "Entity"
+
+
+def multi_csv_guide(profile: InputProfile) -> str:
+    """LLM-facing rules for several CSV files, with examples built from the real files and foreign keys."""
+    by_id = {s.id: s for s in profile.sources}
+    fk = next((f for f in profile.foreign_keys if f["name_match"] and f["child"] != f["parent"]
+               and f.get("parent_key_unique", True)),
+              next((f for f in profile.foreign_keys if f["name_match"]), None))
+    if fk:
+        child, parent = by_id[fk["child"]], by_id[fk["parent"]]
+        pcls, ccls = _class_name(parent.id), _class_name(child.id)
+        ckey = "/".join(f"$({k})" for k in (child.key_candidates[0] if child.key_candidates else [child.fields[0]]))
+        example = f"""   Example — {child.id}.{fk['child_field']} -> {parent.id}.{fk['parent_field']}:
+     {pcls}Mapping:
+       sources:
+         - {parent.yarrrml_source_text()}
+       s: ex:{pcls}/$({fk['parent_field']})
+     {ccls}Mapping:
+       sources:
+         - {child.yarrrml_source_text()}
+       s: ex:{ccls}/{ckey}
+       po:
+         - [ex:has{pcls}, ex:{pcls}/$({fk['child_field']})~iri]"""
+    else:
+        example = "   (no foreign keys were detected; link files only where a column clearly identifies another entity)"
+    composite = next((s for s in profile.sources if not s.unique_fields and s.key_candidates), None)
+    comp = (f"e.g. s: ex:{_class_name(composite.id)}/" + "/".join(f"$({k})" for k in composite.key_candidates[0])
+            if composite else "e.g. s: ex:Entity/$(col_a)/$(col_b)")
+    return f"""### SEVERAL CSV FILES — HOW TO MAP THEM
+The input is {len(profile.sources)} CSV files (the SOURCES above), related through the FOREIGN KEYS listed.
+1. Every mapping iterates over exactly ONE file: copy that file's `sources line` verbatim.
+2. A mapping may only reference columns of its own file. The same column name in another file is a
+   different column (e.g. a foreign key), so check which file a column belongs to.
+3. Give each entity type ONE subject template built from its key column(s), and use exactly that template
+   wherever the entity is referenced.
+4. Link files WITHOUT joins: in the mapping on the child file, build the target IRI from the foreign-key
+   column with the SAME template as the target mapping's subject. Only do this for the FOREIGN KEYS listed
+   (their values are the target's key values; other columns would create links to entities that do not exist).
+{example}
+5. A file without a single-column key uses its unique column combination in the subject, {comp}.
+6. A file that only connects two other files (a junction table) usually becomes links between those
+   entities rather than a class of its own."""
+
+
+def source_key_hint(s: LogicalSource) -> str:
+    """How to identify one record of a source, for subject templates. Never fails: unique columns, else a unique
+    column combination (multi-CSV), else the injected record id (JSON/XML), else an explicit 'no key' note."""
+    if s.unique_fields:
+        ordered = [kc[0] for kc in s.key_candidates if len(kc) == 1] or s.unique_fields
+        return ", ".join(f"$({f})" for f in ordered[:3])
+    combos = [kc for kc in s.key_candidates if len(kc) > 1]
+    if combos:
+        return "no single unique column — use the combination " + " or ".join(
+            "/".join(f"$({k})" for k in kc) for kc in combos[:2])
+    if s.link_fields:
+        return f"no unique field — use $({s.link_fields[0]})"
+    return "no unique column or column pair found — combine the columns that identify a record"
+
+
 def nested_mapping_guide(profile: InputProfile | None) -> str:
-    """LLM-facing rules for mapping nested (JSON/XML) input, with examples built from the real sources."""
+    """LLM-facing rules for mapping nested (JSON/XML) input, with examples built from the real sources.
+    Several CSV files get their own guide (multi_csv_guide)."""
     if not profile or profile.format == "csv":
         return ""
+    if profile.format == "multicsv":
+        return multi_csv_guide(profile)
     sep = "." if profile.format == "json" else "/"
     child = next((s for s in profile.sources if s.parent and s.fields), None)
     parent = next((s for s in profile.sources if child and s.id == child.parent), None)

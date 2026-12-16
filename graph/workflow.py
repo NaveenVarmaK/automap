@@ -14,41 +14,60 @@ from graph.nodes import (
     shacl_validation_node,
 )
 from langgraph.checkpoint.memory import MemorySaver
-from config.settings import RETRY_SYNTAX_MAX, RETRY_LOGIC_MAX, RETRY_SHACL_MAX, RETRY_CQ_MAX
+from config.settings import (
+    RETRY_SYNTAX_MAX, RETRY_LOGIC_MAX, RETRY_SHACL_MAX, RETRY_CQ_MAX, ablation, pipeline_mode,
+)
+from config.telemetry import instrument_node
 import os
 
 
 def build_rml_graph():
+    """Build the pipeline graph.
+
+    With no experiment switches set (the default) this is the full Automap pipeline. The switches in
+    config/settings.py only change routing decisions, and PIPELINE_MODE=single_agent builds the
+    single-agent baseline graph (no mapper / alignment agents; generation done by one prompt).
+    """
+    single_agent = pipeline_mode() == "single_agent"
     workflow = StateGraph(AgentState)
 
+    def add_node(name, fn):
+        # every node is timed and its LLM calls / validation verdicts logged (config/telemetry.py)
+        workflow.add_node(name, instrument_node(name, fn))
+
     # Node Definitions
-    workflow.add_node("analyze_schema", schema_agent_node)
-    workflow.add_node("scout_ontology", ontology_scout_node)
-    workflow.add_node("map_semantics", mapper_agent_node)
-    workflow.add_node("generate_cqs", generate_cqs_node)
-    workflow.add_node("align_schema", schema_alignment_node)
-    workflow.add_node("generate_yarrrml", yarrrml_coordinator_node)
-    workflow.add_node("validate_yarrrml", validation_node)
-    workflow.add_node("refine_logic", refiner_agent_node)
-    workflow.add_node("generate_kg", kg_generation_node)
-    workflow.add_node("shacl_validate", shacl_validation_node)
+    add_node("analyze_schema", schema_agent_node)
+    add_node("scout_ontology", ontology_scout_node)
+    if not single_agent:
+        add_node("map_semantics", mapper_agent_node)
+        add_node("align_schema", schema_alignment_node)
+    add_node("generate_cqs", generate_cqs_node)
+    add_node("generate_yarrrml", yarrrml_coordinator_node)
+    add_node("validate_yarrrml", validation_node)
+    add_node("refine_logic", refiner_agent_node)
+    add_node("generate_kg", kg_generation_node)
+    add_node("shacl_validate", shacl_validation_node)
     # Deterministic SPARQL-based CQ validation on the materialized KG
-    workflow.add_node("sparql_validate_cqs", sparql_cq_validator_node)
+    add_node("sparql_validate_cqs", sparql_cq_validator_node)
 
     # --- Routing Functions ---
+    # Switches are read on every decision, so a batch runner can change them between runs.
     def syntax_check_routing(state):
         feedback = state.get("feedback", "")
         retries = state.get("retry_count", 0)
         if "SYNTAX_ERROR" in feedback:
-            if retries >= RETRY_SYNTAX_MAX:
+            # SINGLE_PASS: nothing translatable to materialise -> the run ends without a KG
+            if ablation("SINGLE_PASS") or retries >= RETRY_SYNTAX_MAX:
                 return END
             return "generate_yarrrml"
-        return "refine_logic"
+        return "generate_kg" if ablation("NO_LOGIC_REFINER") else "refine_logic"
 
     def logic_check_routing(state):
         feedback = state.get("feedback", "")
         retries = state.get("retry_count", 0)
         if "LOGIC_ERROR" in feedback:
+            if ablation("SINGLE_PASS"):
+                return "generate_kg"  # no repair: materialise what was generated and evaluate it
             if retries >= RETRY_LOGIC_MAX:
                 return END
             return "generate_yarrrml"
@@ -64,8 +83,8 @@ def build_rml_graph():
         fb = state.get("feedback", "")
         retries = state.get("retry_count", 0)
         if "SHACL_ERROR" in fb:
-            if retries >= RETRY_SHACL_MAX:
-                # Retry cap reached — accept current KG and move on
+            if ablation("SINGLE_PASS") or retries >= RETRY_SHACL_MAX:
+                # Retry cap reached (or no retries allowed) — accept current KG and move on
                 return "sparql_validate_cqs"
             return "generate_yarrrml"
         return "sparql_validate_cqs"
@@ -76,13 +95,18 @@ def build_rml_graph():
         cq_sparql_retries = state.get("cq_sparql_retry_count", 0)
 
         if "CQ_SPARQL_ERROR" in feedback:
+            if ablation("SINGLE_PASS") or ablation("NO_CQ_FEEDBACK"):
+                # CQs were validated and reported, but failures do not trigger a retry
+                return END
             if cq_sparql_retries >= RETRY_CQ_MAX:
                 print(
                     f"    [SPARQL CQ Validator] Retry cap ({RETRY_CQ_MAX}) reached "
                     "— accepting current KG."
                 )
                 return END
-            if cq_sparql_retries >= 2:
+            deep_retry_possible = not (single_agent or ablation("NO_DEEP_RETRY")
+                                       or ablation("NO_SCHEMA_ALIGNMENT"))
+            if cq_sparql_retries >= 2 and deep_retry_possible:
                 # Deep retry — rebuild entity plan from scratch
                 return "align_schema"
             # Standard retry — re-generate YARRRML with structured SPARQL feedback
@@ -94,16 +118,21 @@ def build_rml_graph():
     # --- Connections ---
     workflow.set_entry_point("analyze_schema")
     workflow.add_edge("analyze_schema", "scout_ontology")
-    workflow.add_edge("scout_ontology", "map_semantics")
-    workflow.add_edge("map_semantics", "align_schema")
-    workflow.add_edge("align_schema", "generate_cqs")
+    if single_agent:
+        # baseline: deterministic profile + ontology context -> CQs (input) -> one generation prompt
+        workflow.add_edge("scout_ontology", "generate_cqs")
+    else:
+        workflow.add_edge("scout_ontology", "map_semantics")
+        workflow.add_edge("map_semantics", "align_schema")
+        workflow.add_edge("align_schema", "generate_cqs")
     workflow.add_edge("generate_cqs", "generate_yarrrml")
     workflow.add_edge("generate_yarrrml", "validate_yarrrml")
 
     workflow.add_conditional_edges(
         "validate_yarrrml",
         syntax_check_routing,
-        {"generate_yarrrml": "generate_yarrrml", "refine_logic": "refine_logic", "__end__": END}
+        {"generate_yarrrml": "generate_yarrrml", "refine_logic": "refine_logic",
+         "generate_kg": "generate_kg", "__end__": END}
     )
 
     workflow.add_conditional_edges(
@@ -124,14 +153,9 @@ def build_rml_graph():
         }
     )
 
-    workflow.add_conditional_edges(
-        "sparql_validate_cqs",
-        sparql_cq_routing,
-        {
-            "generate_yarrrml": "generate_yarrrml",
-            "align_schema": "align_schema",
-            "__end__": END,
-        }
-    )
+    cq_targets = {"generate_yarrrml": "generate_yarrrml", "__end__": END}
+    if not single_agent:
+        cq_targets["align_schema"] = "align_schema"
+    workflow.add_conditional_edges("sparql_validate_cqs", sparql_cq_routing, cq_targets)
 
     return workflow.compile(checkpointer=MemorySaver())

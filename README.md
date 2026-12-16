@@ -184,7 +184,167 @@ To keep this project lightweight and independent, we use **Native Terminal Strea
 * **SHACL Results:** Inline violation count, shapes source (Astrea / rdflib / structural), and retry routing decisions.
 * **CQ Validation:** Per-question PASS/FAIL breakdown with SPARQL retry status.
 
+### Run telemetry and dashboard
+
+Every run (`main.py` or `evaluation/run_experiment.py`) writes structured logs to its run folder, implemented in `config/telemetry.py`. No external service is involved.
+
+| File | Contents |
+|---|---|
+| `run_manifest.json` | Git commit, branch and whether the tree was dirty (with a diff hash); package versions; model, temperature and seed per role; LM Studio model details; retry caps; env flags; sha256 of the data and ontology; the CQs; a fingerprint of the prompt files |
+| `telemetry/llm_calls.jsonl` | One line per LLM call: node, role, model, prompt, completion and reasoning tokens, latency, finish reason, status. Failed calls are logged too. |
+| `telemetry/node_events.jsonl` | One line per graph-node execution: generation attempt, start and end times, duration, status |
+| `telemetry/validation_events.jsonl` | One line per validator verdict (syntax, logic, materialisation, SHACL, CQ): pass or fail, plus each error with a category and a stable signature |
+| `telemetry/kg_first_attempt.nt` | The first KG that materialised, for comparing attempt-1 quality with the final KG |
+| `run_summary.json` | Totals (wall time, LLM calls, tokens by node, role and model, p95 latency, peak GPU memory) and per-layer self-correction statistics: errors caught, fixed and unresolved, mean retries to fix, and whether the run ended with that layer still failing |
+
+```bash
+streamlit run tools/run_dashboard.py
+```
+
+The dashboard has four tabs:
+* **Run:** a node timeline that shows each retry loop, plus time and tokens per node.
+* **LLM calls:** every call, with filters.
+* **Self-correction:** per-layer statistics, a timeline of verdicts and the errors that were never resolved.
+* **Compare runs:** runs grouped by model, dataset or configuration, with mean ± std.
+
+Runs that are still going, or that crashed, are summarised live from their JSONL logs. Set `TELEMETRY=0` to turn all of this off.
+
 ---
+
+## Multiple CSV files (relational input)
+
+`INPUT_DATA_PATH` can also point to several CSV files. Give a folder (it picks up every `*.csv`, `*.tsv` and `*.txt` file, so GTFS feeds work), a glob, or a comma-separated list:
+
+```bash
+INPUT_DATA_PATH=data/input/my_db/                      # folder
+INPUT_DATA_PATH="data/input/my_db/*.csv"               # glob
+INPUT_DATA_PATH=data/a.csv,data/b.csv                  # list
+```
+
+Each file becomes one logical source (`tools/source_profiler.py`, input format `multicsv`). The profiler also works out, from the data:
+
+- **Keys:** each file's key, either a unique column or a unique combination such as `(trip_id, stop_sequence)`.
+- **Foreign keys:**
+  - *By name:* `trips.route_id → routes.route_id`. At least 90% of the child's values must occur in the parent key. Grouping keys such as `trips.shape_id → shapes.shape_id` count too.
+  - *By values only:* listed as "possible". These need complete value inclusion, an identifier-like column name and non-trivial values.
+
+The agents get the file structure, the foreign keys and a guide built from the real files. Files are linked with **shared URI templates**, not joins: the trips mapping writes `[ex:route, ex:Route/$(route_id)~iri]`, and the routes mapping's subject is `ex:Route/$(route_id)`.
+
+The logic refiner adds two checks for multi-file input:
+
+- **Per-file coverage:** a column counts only if a mapping on its own file references it. Missing columns are auto-injected per file.
+- **`LINK KEY MISMATCH`:** a cross-file link must use values that actually occur in the target's key column, otherwise the links point to entities that don't exist. The error names the right foreign-key column.
+
+Evaluation also works on multi-file input: entity alignment uses values from all files, placement coverage reads every file's rows, and the manifest stores a hash over all input files.
+
+---
+
+## Ontology context for large ontologies
+
+Each generation agent used to cut the ontology text at a fixed size: 4,000 characters for the entity builder (1,500 on retries), 3,000 for the linker. For a large ontology the cut kept little more than the prefix list. For GTFS, 12% of its terms were visible on the first attempt and 0% on retries, so the model invented terms such as `gtfs:hasRoute`. `tools/ontology_context.py` replaces the cut text **only when it hides most of the vocabulary**:
+
+| Situation | What the prompt gets |
+|---|---|
+| The text fits, or the cut text still shows ≥ 50% of the ontology's own terms | **Unchanged**: the plain text, as before |
+| Otherwise | A **compact vocabulary**: one line per class or property, with its kind, `domain -> range` and a short label, built from the ontology including `owl:imports` |
+| Even the compact list exceeds `ONTOLOGY_COMPACT_CHARS` (default 12k characters) | **Retrieved terms**, ranked by word overlap with the file and column names, plus the domain/range classes of the chosen properties and the properties of the chosen classes |
+
+- **What changes and what doesn't:** IMDB and PODIO first-attempt prompts are byte-identical to before. Only the slim retry prompts change, where the old cut showed 0–28% of the terms. GTFS (171 terms) now appears complete, about 3k tokens.
+- **Switches:** `ONTOLOGY_CONTEXT=raw` restores the old behaviour, and `compact` forces the new one. Both are run configurations (`ontology_context_raw` / `_compact`).
+- **Logging:** every switch is logged to `<run_dir>/ontology_context.jsonl`.
+- **Metric:** `L2_ontoctx_recall` reports what share of the gold mapping's vocabulary the model was shown.
+
+Kind mismatches from the vocabulary check (an object property used with a literal, or the reverse) **block** like invented terms: once per term, up to `VOCAB_MAX_RETRIES` times. Their feedback includes a concrete fix built from the property's range, for example `[gtfs:pickupType, transport:PickupType/$(pickup_type)~iri]` for a code list. `VOCAB_KIND_BLOCKING=0` makes them advisory only.
+
+---
+
+## Evaluation (revised metrics)
+
+Full definitions are in [`docs/EVALUATION_METRICS.md`](docs/EVALUATION_METRICS.md).
+
+**Primary metrics:**
+- **Canonical triple F1** (`L2_canon_f1`): generated entities are aligned one-to-one to gold entities by the source key values in their IRIs, then triples are compared. It's also reported by triple kind: type, literal and link.
+- **Query-answer F1** (`L5_qa_f1`): held-out SELECT queries generated from the gold KG, never shown to the pipeline.
+
+**Secondary metrics and diagnostics:** strict triple F1, the legacy normalised F1 together with an analysis of its false matches, correct-placement column coverage, datatype agreement and invalid literal forms. The CQ pass rate is the pipeline's internal feedback signal and is not used as an evaluation metric.
+
+```bash
+# once per dataset: generate and freeze the held-out test set
+python -m evaluation.test_queries generate --gold <gold.nt> --out <dataset>/test_queries.json
+
+# evaluate a run (Level 5 is added when --test-queries is given)
+python main.py --eval 1 2 3 --gold <gold.nt> --test-queries <dataset>/test_queries.json
+
+# re-score existing run folders with the current metrics
+python -m evaluation.rescore --runs data/output/run_A data/output/run_B --gold <gold.nt> \
+    --test-queries <dataset>/test_queries.json [--source <input file>]
+```
+
+For a secondary, LLM-based check, `python -m evaluation.test_queries score ... --graphstrider` answers the same questions with GraphStrider on the gold KG and on the generated KG, then compares the answers.
+
+---
+
+## Experiments: Ablations and Single-Agent Baseline
+
+These switches exist only to produce the comparison runs for the paper. **All of them are off by default**: `python main.py` always runs the full multi-agent pipeline, unchanged. The active configuration is recorded in every run's `run_manifest.json` under `experiment_config`.
+
+| Switch (CLI / env) | Effect |
+|---|---|
+| `--mode single-agent` / `PIPELINE_MODE=single_agent` | **Baseline:** one prompt (`agents/single_agent.py`) writes the whole YARRRML from the deterministic data profile, the ontology context and the CQs. There are no schema, mapper or alignment agents and no sub-agents. Validators, feedback, retry caps, deterministic repairs and the one-shot examples are the same as in the full pipeline. |
+| `--single-pass` / `SINGLE_PASS=1` | One generation and no retries. A mapping that fails the logic check is still materialised and evaluated; a syntax failure ends the run. |
+| `--disable schema-alignment` / `NO_SCHEMA_ALIGNMENT=1` | Skips the entity plan. The relationship linker runs only if more than one entity mapping exists. |
+| `--disable cq-guidance` / `NO_CQ_GUIDANCE=1` | The generation prompts do not see the CQs. |
+| `--disable cq-feedback` / `NO_CQ_FEEDBACK=1` | CQs are still validated and reported, but a failure never triggers a retry. |
+| `--disable logic-refiner` / `NO_LOGIC_REFINER=1` | A syntax-valid mapping goes straight to KG generation. |
+| `--disable deep-retry` / `NO_DEEP_RETRY=1` | CQ retries never re-enter schema alignment. |
+| `--disable subagents` / `NO_SUBAGENTS=1` | One prompt replaces the prefix, entity and linker sub-agents. It still receives the planning agents' outputs. |
+| `--disable vocab-check` / `NO_VOCAB_CHECK=1` | Skips the ontology vocabulary check (`VOCAB_ERROR` for invented or misused ontology terms). |
+
+Batch runs use named configurations (`EXPERIMENT_CONFIGS` in `evaluation/run_experiment.py`). For a fair comparison, set a fixed `cqs` file per dataset in `DATASETS`, so every configuration sees the same questions:
+
+```bash
+python -m evaluation.run_experiment --levels 1 2 3 --repeat 5 \
+    --configs full single_agent single_agent_single_pass no_cq_guidance no_logic_refiner
+```
+
+In the dashboard, open **Compare runs** and choose *Group repeated runs by → config* to get mean ± std per configuration.
+
+**Budget-matched baseline (best-of-N).** A baseline configuration is run repeatedly until it has used the same tokens as the full pipeline. The best candidate is picked using only the pipeline's own validators, never the gold KG:
+
+```bash
+python -m evaluation.best_of_n --dataset imdb_diamonds_json --llm <name> --base-config single_agent_single_pass \
+    --budget-from-runs "data/experiments/imdb_diamonds_json__<name>__full__*"   # or --budget-tokens N
+```
+
+Results go to `data/experiments/best_of_n__*.json` and `best_of_n_log.csv`. Both report the selected candidate, the mean over candidates, and the oracle best, which is only an upper bound because it uses the gold.
+
+**Non-interactive CQ loop.** By default the CQ validator stops to ask whether to keep retrying once at least 70% of CQs pass, and it auto-accepts after 5 s. `run_experiment.py` therefore sets `CQ_CONTINUE_THRESHOLD=1.01` for every configuration, so a CQ failure always triggers a retry, up to `RETRY_CQ_MAX`. When you compare runs started by hand with `main.py`, set the same value in every run, for example `CQ_CONTINUE_THRESHOLD=1.01 uv run python main.py ...`. Otherwise the result depends on whether someone pressed a key.
+
+---
+
+## BLINKG benchmark
+
+[BLINKG](https://github.com/citiususc/blinkg) (Castedo et al., TGDK 2026) is a benchmark for LLM-based KG construction. It comes in three scenarios: eight atomic cases (1A–1H, with CSV, JSON and XML inputs), GTFS (d1–d6) and public procurement (ePO, XML). BLINKG scores a **mapping table**, one row per mapped property, against its gold tables, so Automap's results compare directly with the published LLM results.
+
+`evaluation/blinkg.py` turns the RML that was actually materialised into that table, deterministically. Per row it records the data reference, property, class, related class, subject template, join, datatype, language and function. The gold is used only for its column names and for scoring.
+
+Setup (once): clone the repository to `data/input/blinkg-main`, then create its scorer environment. The scorer uses sentence-transformers/torch, which stay out of the pipeline's venv:
+
+```bash
+cd data/input/blinkg-main && uv venv .blinkg && VIRTUAL_ENV=.blinkg uv pip install torch -e .
+```
+
+Run and score:
+
+```bash
+python main.py --blinkg scenario2_d1                     # one case: inputs, ontology+SKOS, base URI set for you
+python main.py --blinkg blinkg_s1_1A_json --eval 1 2 3   # scenario 1 also has a gold KG -> canonical F1
+python -m evaluation.run_experiment --levels 1 --dataset "blinkg_s1_*" --repeat 3
+python -m evaluation.blinkg score data/output/run_<id> --case scenario2_d1   # re-score a run
+python -m evaluation.blinkg list
+```
+
+Results go to `blinkg_table.md` and `blinkg_metrics.json` in the run folder: precision, recall and F1 per column at threshold 0.8, plus `blinkg_f1_mean`.
 
 ## Installation & Setup
 

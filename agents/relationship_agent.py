@@ -276,8 +276,8 @@ def call_relationship_agent(state: dict, current_yarrrml: str) -> str:
 
     MAX_ONTOLOGY = 3000
     MAX_MAPPING = 2000
-    if len(ontology) > MAX_ONTOLOGY:
-        ontology = ontology[:MAX_ONTOLOGY] + "\n... (truncated)"
+    from tools.ontology_context import ontology_for_prompt
+    ontology = ontology_for_prompt(state, ontology, MAX_ONTOLOGY, "relationship_linker")
     if len(mapping) > MAX_MAPPING:
         mapping = mapping[:MAX_MAPPING] + "\n... (truncated)"
 
@@ -293,7 +293,8 @@ def call_relationship_agent(state: dict, current_yarrrml: str) -> str:
 Follow the URI_TEMPLATE_LINKS from the plan exactly.
 """
 
-    cqs = state.get("competency_questions", [])
+    from config.settings import guidance_cqs
+    cqs = guidance_cqs(state)  # empty under NO_CQ_GUIDANCE
     cq_section = ""
     if cqs:
         cq_list = "\n".join(f"  - {q}" for q in cqs)
@@ -373,7 +374,8 @@ Output ONLY the new ADD_TO link entries, or NONE if all links already exist.
         HumanMessage(content=human_prompt),
     ]):
         raw_output += chunk.content
-    raw_output = _strip_markdown(raw_output.strip())
+    from config.llm_output import extract_block
+    raw_output = _strip_markdown(extract_block(raw_output, ("ADD_TO", "NONE"), "RelationshipAgent").strip())
 
     # Parse and merge
     link_instructions = _parse_link_instructions(raw_output)

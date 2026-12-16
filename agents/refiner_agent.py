@@ -1,3 +1,4 @@
+import os
 import re
 from config.settings import get_llm
 from config.prefixes import WELL_KNOWN_PREFIXES, IMPLICIT_PREFIXES, URI_SCHEMES
@@ -323,6 +324,33 @@ def _strip_unused_prefixes(yarrrml_str: str, data: dict) -> tuple[str, list[str]
 # Deterministic structural checks
 # ────────────────────────────────────────────────────────────────────
 
+_PARENT_COPY_PREFIX = re.compile(r"^(?:_[A-Za-z0-9_]+[./])+")
+
+
+def _canonical_subject(s: str) -> str:
+    """Subject template with parent-copy references resolved, for "same node?" comparisons.
+
+    For nested JSON/XML a mapping on a child source rebuilds its parent's IRI from the injected
+    parent fields: ``example:Film/$(_movies.movie_id)`` on 'genres' is the same IRI as
+    ``example:Film/$(movie_id)`` on 'movies'. Namespace prefix and ``~iri`` are ignored, matching
+    the island check's prefix tolerance.
+    """
+    s = re.sub(r"\$\(([^)]+)\)", lambda m: "$(" + _PARENT_COPY_PREFIX.sub("", m.group(1).strip()) + ")", str(s))
+    s = s.replace("~iri", "").strip()
+    if ":" in s and not s.startswith("http"):
+        s = s.split(":", 1)[1]
+    return re.sub(r"/+", "/", s).rstrip("_/")
+
+
+def _shares_subject(name: str, mappings: dict) -> bool:
+    """True when another mapping produces the same subject IRIs (it describes the same node)."""
+    mine = _canonical_subject((mappings.get(name) or {}).get("s", "") or "")
+    if "$(" not in mine:
+        return False
+    return any(other != name and isinstance(m, dict) and _canonical_subject(m.get("s", "") or "") == mine
+               for other, m in mappings.items())
+
+
 def _check_islands(mappings: dict) -> list[str]:
     """Detect mappings whose subjects are never referenced as objects
     anywhere else AND that have no outgoing object-property links.
@@ -430,7 +458,7 @@ def _check_islands(mappings: dict) -> list[str]:
             if has_outgoing:
                 break
 
-        if not is_referenced and not has_outgoing:
+        if not is_referenced and not has_outgoing and not _shares_subject(name, valid_mappings):
             errors.append(
                 f"Mapping '{name}' is DISCONNECTED — its subject is never "
                 f"referenced from another mapping and it has no outgoing "
@@ -719,11 +747,16 @@ def _auto_fix_redundancy(
                     mapping_classes[mname] = str(entry[1])
                     break
 
-    # Only treat as redundant if mappings share the same class
+    # Only treat as redundant if mappings share the same class AND read the same source: with several
+    # input files, the same column name in two files is two different fields (city_en.Name vs city_es.Name),
+    # not a duplicate. With one input file every mapping shares the source, so nothing changes there.
+    def _source_of(m):
+        return str((mappings.get(m) or {}).get("sources", "")) if isinstance(mappings.get(m), dict) else ""
+
     redundant = {}
     for (pred, col), mnames in redundant_raw.items():
         classes = {mapping_classes.get(m, f"unknown_{m}") for m in mnames}
-        if len(classes) == 1:
+        if len(classes) == 1 and len({_source_of(m) for m in mnames}) == 1:
             redundant[(pred, col)] = mnames
 
     if not redundant:
@@ -1515,6 +1548,7 @@ def _auto_fix_islands(
     yarrrml_str: str,
     data: dict,
     mappings: dict,
+    profile=None,
 ) -> tuple[str, list[str]]:
     """Deterministically wire disconnected (island) mappings to the primary.
 
@@ -1572,7 +1606,7 @@ def _auto_fix_islands(
             for other, other_base in subject_bases.items()
             if other != name
         )
-        if not referenced and not has_outgoing:
+        if not referenced and not has_outgoing and not _shares_subject(name, mappings):
             islands.append(name)
 
     if not islands:
@@ -1603,6 +1637,27 @@ def _auto_fix_islands(
         if not island_subj:
             continue
         link_value = f"{island_subj}~iri"
+
+        # Nested input: the link goes into the primary mapping, so it may only use fields the
+        # primary's source can see. Resolve parent-copy refs ($(_movies.movie_id) -> $(movie_id))
+        # when that works; otherwise leave the island to the LLM instead of injecting a foreign field.
+        if profile is not None and len(getattr(profile, "sources", [])) > 1:
+            from tools.source_profiler import mapping_source_ids
+            psid = mapping_source_ids(mappings, profile).get(primary)
+            psrc = next((x for x in profile.sources if x.id == psid), None)
+            if psrc is not None:
+                visible = set(psrc.fields) | set(psrc.link_fields)
+
+                def _resolve(m, _visible=visible):
+                    ref = m.group(1).strip()
+                    if ref in _visible:
+                        return m.group(0)
+                    bare = _PARENT_COPY_PREFIX.sub("", ref)
+                    return f"$({bare})" if bare in _visible else m.group(0)
+                link_value = re.sub(r"\$\(([^)]+)\)", _resolve, link_value)
+                refs = {r.strip() for r in re.findall(r"\$\(([^)]+)\)", link_value)}
+                if refs - visible:
+                    continue
 
         new_entry = f"      - [{pred}, {link_value}]"
 
@@ -1693,7 +1748,7 @@ def _auto_drop_phantom_mappings(
             for other, other_base in subject_bases.items()
             if other != name
         )
-        if not referenced and not has_outgoing:
+        if not referenced and not has_outgoing and not _shares_subject(name, mappings):
             disconnected.append(name)
 
     if not disconnected:
@@ -1842,6 +1897,49 @@ def _auto_drop_phantom_mappings(
     return "\n".join(lines), fixes
 
 
+def _multi_csv_coverage(yarrrml: str, data: dict, mappings: dict, profile, conflict_cols: set,
+                        state: dict) -> tuple[str, dict, dict, str | None]:
+    """Per-file column coverage for multi-CSV input, with per-file auto-injection.
+    Returns (yarrrml, data, mappings, error message or None)."""
+    import json as _json
+    from tools.source_profiler import mapping_source_ids
+    src_of = mapping_source_ids(mappings, profile)
+    refs: dict[str, set] = {}
+    for mname, sid in src_of.items():
+        refs.setdefault(sid, set()).update(_extract_yarrrml_columns(_json.dumps(mappings.get(mname), default=str)))
+    missing_by_src: dict[str, list[str]] = {}
+    for src in profile.sources:
+        miss = [f for f in src.fields
+                if f not in refs.get(src.id, set()) and f not in conflict_cols
+                and (src.stats.get(f) or {}).get("present", 1) > 0]
+        if miss:
+            missing_by_src[src.id] = miss
+    for sid, miss in list(missing_by_src.items()):
+        if sid not in set(src_of.values()):
+            continue  # no mapping on this file at all: reported below, nothing to inject into
+        yarrrml, still, fixes = _auto_inject_missing_columns(
+            yarrrml, data, mappings, miss, field_source={f: sid for f in miss}, mapping_source=src_of)
+        if fixes:
+            data = _parse_yarrrml(yarrrml) or data
+            if data and isinstance(data.get("mappings"), dict):
+                mappings = data["mappings"]
+                src_of = mapping_source_ids(mappings, profile)
+            for fix in fixes:
+                print(f"    [Refiner] Auto-inject ({sid}): {fix}")
+        missing_by_src[sid] = still
+    missing_by_src = {k: v for k, v in missing_by_src.items() if v}
+    if not missing_by_src:
+        return yarrrml, data, mappings, None
+    flat = sorted({f for v in missing_by_src.values() for f in v})
+    unmapped_files = [sid for sid in missing_by_src if sid not in set(src_of.values())]
+    detail = "; ".join(f"{sid}: {', '.join(v)}" for sid, v in sorted(missing_by_src.items()))
+    msg = (f"COLUMN COVERAGE FAILURE — {sum(len(v) for v in missing_by_src.values())} column(s) are NOT referenced "
+           f"by a mapping on their own file: [{', '.join(flat)}]. Per file: {detail}.")
+    if unmapped_files:
+        msg += f" Files with no mapping at all: {', '.join(unmapped_files)}."
+    return yarrrml, data, mappings, msg
+
+
 def call_refiner_llm(state: AgentState) -> dict:
     """Three-phase refinement:
 
@@ -1969,6 +2067,37 @@ def call_refiner_llm(state: AgentState) -> dict:
                 print(f"    [INFO] {w}")   # log but don't block
         all_errors.extend(blocking_class_errors)
 
+        # ── Ontology vocabulary check (VOCAB_ERROR): invented / misused ontology terms ──
+        # Each distinct problem blocks at most VOCAB_MAX_RETRIES times; after that it is only reported
+        # (an "advisory"), so a term the model cannot fix never turns into a run without a KG, while a
+        # NEW invented term appearing in a later attempt is still blocked. Advisories stay visible in the
+        # telemetry as unresolved (they are not counted as fixed).
+        from config.settings import ablation as _ablation
+        state["vocab_advisories"] = []
+        if not _ablation("NO_VOCAB_CHECK"):
+            from tools.vocab_check import check_mapping as _vocab_check
+            _vocab_errors = _vocab_check(data, state.get("ontology_path"), state.get("base_uri"))
+            _max_vocab = int(os.getenv("VOCAB_MAX_RETRIES", "2"))
+            _counts = dict(state.get("vocab_error_counts") or {})
+            # Kind mismatches (object vs datatype property) block by default, like invented terms (per-term budget).
+            # The feedback carries a concrete fix built from the property's range (e.g. an IRI template for a
+            # code list), which made GTFS code lists IRIs in one retry (canonical F1 0.58 -> 0.72, single runs).
+            # VOCAB_KIND_BLOCKING=0 makes them advisory only.
+            _kind_blocking = os.getenv("VOCAB_KIND_BLOCKING", "1") == "1"
+            for _e in _vocab_errors:
+                _key = re.sub(r"mapping '[^']*'", "mapping", _e)[:220]
+                if "[wrong kind]" in _e and not _kind_blocking:
+                    state["vocab_advisories"].append(_e)
+                    print(f"    [INFO] (advisory) {_e}")
+                    continue
+                if _counts.get(_key, 0) < _max_vocab:
+                    _counts[_key] = _counts.get(_key, 0) + 1
+                    all_errors.append(_e)
+                else:
+                    state["vocab_advisories"].append(_e)
+                    print(f"    [INFO] (vocabulary retry budget used for this term) {_e}")
+            state["vocab_error_counts"] = _counts
+
         dup_errors, current_conflict_cols = _check_duplicate_predicates(mappings)
 
         # ── Auto-fix duplicate predicates before reporting them ────
@@ -2016,8 +2145,21 @@ def call_refiner_llm(state: AgentState) -> dict:
                 mappings = fixed_data["mappings"]
 
         # ── Islands check — auto-fix first, report only if unfixable ──
-        if not all_errors:
-            fixed_yarrrml, island_fixes = _auto_fix_islands(yarrrml, data, mappings)
+        from tools.source_profiler import profile_from_state as _pfs_mc
+        _mc_profile = _pfs_mc(state) if state.get("input_format") == "multicsv" else None
+        if _mc_profile is not None and not all_errors:
+            # Several CSV files: a file without any foreign key (e.g. feed_info) is a legitimately standalone
+            # entity, so its mapping is never an "island". Auto-wiring and phantom-drop are skipped: both
+            # move links / columns into another mapping, which across files creates foreign-field references.
+            from tools.source_profiler import mapping_source_ids as _msi
+            _related = {fk["child"] for fk in _mc_profile.foreign_keys} | {fk["parent"] for fk in _mc_profile.foreign_keys}
+            _src = _msi(mappings, _mc_profile)
+            _checked = {k: v for k, v in mappings.items() if _src.get(k) in _related or k not in _src}
+            all_errors.extend(_check_islands(_checked) if len(_checked) > 1 else [])
+        elif not all_errors:
+            from tools.source_profiler import is_nested as _is_nested, profile_from_state as _pfs
+            fixed_yarrrml, island_fixes = _auto_fix_islands(
+                yarrrml, data, mappings, _pfs(state) if _is_nested(state) else None)
             if island_fixes:
                 fixed_data = _parse_yarrrml(fixed_yarrrml)
                 if fixed_data and isinstance(fixed_data.get("mappings"), dict):
@@ -2071,6 +2213,9 @@ def call_refiner_llm(state: AgentState) -> dict:
     _nested_profile = profile_from_state(state) if is_nested(state) else None
     if _nested_profile and mappings:
         all_errors.extend(foreign_reference_errors(mappings, _nested_profile))
+        if _nested_profile.format == "multicsv":
+            from tools.source_profiler import link_key_errors
+            all_errors.extend(link_key_errors(mappings, _nested_profile))
 
     # ── Fix 1: FLAT→MULTI-NODE override ───────────────────────────
     # If the entity agent produced >1 mapping but the alignment label says
@@ -2082,7 +2227,14 @@ def call_refiner_llm(state: AgentState) -> dict:
             print("    [Refiner] FLAT→MULTI-NODE promoted (>1 mapping detected)")
 
     # ── Phase 1b: column-coverage (tolerant of known conflicts) ──
-    if csv_columns:
+    if _nested_profile and _nested_profile.format == "multicsv" and mappings:
+        # Several CSV files share column names, so coverage is per file: a column counts only when a
+        # mapping iterating over ITS file references it.
+        yarrrml, data, mappings, cov_error = _multi_csv_coverage(
+            yarrrml, data, mappings, _nested_profile, all_conflict_cols, state)
+        if cov_error:
+            all_errors.append(cov_error)
+    elif csv_columns:
         mapped = _extract_yarrrml_columns(yarrrml)
         missing = sorted(csv_columns - mapped)
         # Columns that were intentionally omitted to avoid duplicate-

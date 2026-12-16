@@ -155,7 +155,8 @@ Generate {5}-{10} Competency Questions for this dataset now."""
     ])
 
     raw = response.content if hasattr(response, "content") else str(response)
-    return _parse_cq_list(raw)
+    from config.llm_output import extract_numbered_list
+    return _parse_cq_list(extract_numbered_list(raw, "CQGenerator"))
 
 
 def _parse_cq_list(text: str) -> list[str]:

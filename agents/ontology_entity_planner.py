@@ -243,8 +243,18 @@ def build_deterministic_entity_plan(
         op["range"] for op in obj_props if op.get("range")
     }
 
-    # All classes to create mappings for (declared + range classes)
-    all_classes = list(dict.fromkeys(parsed["classes"] + list(range_classes)))
+    # Classes to create mappings for: only those the data actually describes, i.e. with at least one
+    # column matched to one of their data properties, or a link target whose key column is present.
+    # (Planning every ontology class gave empty entities that reused the row key -> invented resources.)
+    candidates = list(dict.fromkeys(parsed["classes"] + list(range_classes)))
+
+    def _has_data(cls: str) -> bool:
+        return any(i["prop_type"] == "data" and i.get("domain") == cls for i in col_map.values())
+
+    all_classes = [c for c in candidates
+                   if _has_data(c) or (c in range_classes and _find_fk_col_for_class(c, obj_props, csv_columns))]
+    if not all_classes:
+        raise ValueError("no ontology class matches any column — cannot build deterministic plan")
     multi_node = len(all_classes) > 1
 
     # Detect primary key column generically: first column whose name ends with
@@ -280,7 +290,8 @@ def build_deterministic_entity_plan(
             id_col = pk_col or csv_columns[0]
 
         # Subject template
-        subj_template = f"ex:{cls_local}/$({id_col})"
+        cls_prefix = cls.split(":")[0] if ":" in cls and not cls.startswith("http") else domain_pfx
+        subj_template = f"{cls_prefix}:{cls_local}/$({id_col})"
 
         lines.append(f"ENTITY: {mapping_name}")
         lines.append(f"  CLASS: {cls}")
@@ -307,9 +318,10 @@ def build_deterministic_entity_plan(
                 range_cls = op.get("range") or ""
                 range_local = range_cls.split(":")[-1] if ":" in range_cls else range_cls
                 fk_col = _find_fk_col_for_class(range_cls, obj_props, csv_columns)
-                if fk_col:
+                if fk_col and range_cls in all_classes:
+                    range_prefix = range_cls.split(":")[0] if ":" in range_cls else domain_pfx
                     lines.append(
-                        f"    - {op['name']} -> ex:{range_local}/$({fk_col})~iri"
+                        f"    - {op['name']} -> {range_prefix}:{range_local}/$({fk_col})~iri"
                     )
 
         lines.append("")

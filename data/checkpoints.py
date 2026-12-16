@@ -49,3 +49,5 @@ class AgentState(TypedDict):
     shacl_retry_count: int                 # dedicated SHACL retry counter (independent of global retry_count)
     shacl_violation_fingerprint: str       # MD5 of last violation set — used to detect persistent violations
     _prev_shacl_violations: list           # raw violation list from previous SHACL run (for superset check)
+    vocab_error_counts: dict               # VOCAB_ERROR key -> times it blocked (per-term retry budget)
+    vocab_advisories: list                 # VOCAB_ERRORs past their budget: reported, not blocking

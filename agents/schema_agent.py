@@ -24,7 +24,8 @@ This is a nested {schema_data.get('input_format', 'JSON/XML').upper()} file spli
 identifiers, and how the sources relate (child sources are nested inside their parent).
 """
     else:
-        human_prompt = f"""Columns: {schema_data['columns']}
+        source = f"Source file: {schema_data['source_file']}\n" if schema_data.get("source_file") else ""
+        human_prompt = f"""{source}Columns: {schema_data['columns']}
 Sample Data: {schema_data['sample']}
 
 Analyze this CSV structure now.

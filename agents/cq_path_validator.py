@@ -659,7 +659,8 @@ def _invoke(llm, messages) -> str:
     text = resp.content if hasattr(resp, "content") else str(resp)
     if isinstance(text, list):  # some providers return content blocks
         text = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in text)
-    return THINK_BLOCK.sub("", text).strip()
+    from config.llm_output import extract_last_json
+    return extract_last_json(THINK_BLOCK.sub("", text), "CQ planner").strip()
 
 
 def _feedback(parsed: ParsedPlan, failed: list[tuple[int, list[Attempt]]]) -> str:

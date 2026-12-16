@@ -116,8 +116,14 @@ def call_schema_alignment_agent(state: dict) -> dict:
     if not is_retry and not nested:
         try:
             from agents.ontology_entity_planner import build_deterministic_entity_plan
+            from config.settings import ablation
+            planner_ontology = ontology
+            if ablation("DETERMINISTIC_PLANNER") and state.get("ontology_path"):
+                # the planner parses Turtle; the scout's text is a summary it cannot read
+                with open(state["ontology_path"], encoding="utf-8") as _fh:
+                    planner_ontology = _fh.read()
             plan_text, multi_node = build_deterministic_entity_plan(
-                ontology, columns, base_uri
+                planner_ontology, columns, base_uri
             )
             if "ENTITY:" in plan_text:
                 print("  [Schema Alignment] Deterministic plan built (<1s) — skipping LLM")
@@ -130,13 +136,16 @@ def call_schema_alignment_agent(state: dict) -> dict:
     llm = get_llm_with_retry(role="schema_alignment")
 
     unique_cols = schema.get("raw", {}).get("unique_columns", [])
+    _src = schema.get("raw", {}).get("source_file")
+    source_line = f"**Source file:** {_src}\n" if _src else ""
     sample = schema.get("raw", {}).get("sample", "")
     analysis = schema.get("analysis", "")
     mapping_plan = state.get("mapping_plan", {}).get("analysis", "")
 
     # Include competency questions if provided
     cq_section = ""
-    cqs = state.get("competency_questions", [])
+    from config.settings import guidance_cqs
+    cqs = guidance_cqs(state)  # empty under NO_CQ_GUIDANCE
     if cqs:
         cq_list = "\n".join(f"  - {q}" for q in cqs)
         cq_section = f"""
@@ -365,7 +374,8 @@ ENTITY: <MetadataMappingName>  (if metadata property exists)
     retry_count = state.get("retry_count", 0)
     if retry_count >= 2:
         # Slim-mode: only columns, top-3 failing CQs, truncated ontology
-        ontology_trimmed = ontology[:2000] + "\n...(truncated)" if len(ontology) > 2000 else ontology
+        from tools.ontology_context import ontology_for_prompt
+        ontology_trimmed = ontology_for_prompt(state, ontology, 2000, "schema_alignment_retry", suffix="\n...(truncated)")
         # Keep only the first failing CQs from cq_section
         cq_section_trimmed = cq_section[:600] + "\n...(truncated)" if len(cq_section) > 600 else cq_section
         human_prompt = f"""### INPUT (slim — attempt {retry_count + 1})
@@ -373,7 +383,7 @@ ENTITY: <MetadataMappingName>  (if metadata property exists)
 **Ontology (truncated):**
 {ontology_trimmed}
 
-{nested_block if nested else f"**CSV Columns:** {columns}"}
+{nested_block if nested else f"{source_line}**CSV Columns:** {columns}"}
 
 **Base URI:** {base_uri}
 {obj_prop_section}{cq_section_trimmed}
@@ -386,7 +396,7 @@ Produce the Functional Entity Plan now.
 **Ontology:**
 {ontology}
 
-{nested_block if nested else f"""**CSV Columns:** {columns}
+{nested_block if nested else f"""{source_line}**CSV Columns:** {columns}
 **Columns with ALL unique values (safe as URI keys):** {unique_cols if unique_cols else 'NONE — consider using a composite key or row index'}
 **CSV Sample Data:** {sample}"""}
 
@@ -414,7 +424,8 @@ Produce the Functional Entity Plan now.
         HumanMessage(content=human_prompt),
     ]):
         plan_text += chunk.content
-    plan_text = plan_text.strip()
+    from config.llm_output import extract_block
+    plan_text = extract_block(plan_text, ("MULTI_NODE", "ENTITY:", "STRUCTURE"), "SchemaAlignment").strip()
 
     # Determine if multi-node was detected (case-insensitive)
     import re

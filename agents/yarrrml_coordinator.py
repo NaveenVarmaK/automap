@@ -389,48 +389,15 @@ def _apply_base_uri_to_subjects(yarrrml_str: str, base_uri: str) -> tuple[str, l
         return yarrrml_str, []
 
 
-def coordinate_yarrrml_generation(state: dict) -> dict:
-    """Orchestrate YARRRML generation via three specialised sub-agents.
+def _generate_with_subagents(state: dict, debug_dir: str, attempt_num: int, DEBUG_MODE: bool):
+    """Steps 1-4 of the default pipeline: prefix + entity sub-agents, then the relationship linker.
 
-    Steps
-    -----
-    1. **PrefixAgent**       – produce the ``prefixes:`` block.
-    2. **EntityAgent**       – produce ``mappings:`` with data properties
-       (no joins between mappings).
-    3. **Assemble**          – merge prefixes + entities into intermediate
-       YARRRML.
-    4. **RelationshipAgent** – add join / object-property PO entries to
-       connect the mappings.
-    5. **Normalise**         – fix CSV source paths in the final output.
-
-    Parameters
-    ----------
-    state : dict
-        The full pipeline ``AgentState``.
-
-    Returns
-    -------
-    dict
-        ``prefixes_output``  – raw PrefixAgent output
-        ``entity_yarrrml``   – raw EntityAgent output
-        ``yarrrml_output``   – final assembled YARRRML (with relationships)
+    Returns (prefixes_output, entity_output, yarrrml, current_entity_plan).
     """
     # Lazy imports to avoid circular dependencies
     from agents.prefix_agent import call_prefix_agent
     from agents.entity_agent import call_entity_agent
     from agents.relationship_agent import call_relationship_agent
-
-    csv_path = state["csv_path"]
-    csv_source = f"{csv_path}~csv"
-    csv_name = os.path.basename(csv_path)
-
-    # Attempt number for per-attempt debug files
-    attempt_num = state.get("retry_count", 0) + 1
-    run_dir = state.get("run_dir", "data/output/debug")
-    debug_dir = os.path.join(run_dir, "debug")
-    os.makedirs(debug_dir, exist_ok=True)
-
-    DEBUG_MODE = os.getenv("DEBUG_PIPELINE", "true").lower() == "true"
 
     # ── Step 1: Generate prefixes (cached across retries) ─────────
     existing_prefixes = state.get("prefixes_output", "")
@@ -506,7 +473,15 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
             f.write(intermediate)
 
     # ── Step 4: Add relationships / joins ─────────────────────────
-    is_multi_node = state.get("schema_alignment", {}).get("multi_node", False)
+    _alignment = state.get("schema_alignment", {}) or {}
+    is_multi_node = _alignment.get("multi_node", False)
+    if _alignment.get("skipped"):
+        # NO_SCHEMA_ALIGNMENT: no plan to say FLAT/MULTI — run the linker iff >1 entity mapping exists
+        try:
+            import yaml as _y
+            is_multi_node = len((_y.safe_load(intermediate) or {}).get("mappings") or {}) > 1
+        except Exception:
+            is_multi_node = True
     if is_multi_node:
         print("    [Coordinator] Step 3/3: Adding relationships and joins...")
         try:
@@ -521,6 +496,66 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
     if DEBUG_MODE:
         with open(os.path.join(debug_dir, f"attempt_{attempt_num}_after_links.yaml"), "w") as f:
             f.write(final_yarrrml)
+
+    return prefixes_output, entity_output, final_yarrrml, current_entity_plan
+
+
+def coordinate_yarrrml_generation(state: dict) -> dict:
+    """Orchestrate YARRRML generation via three specialised sub-agents.
+
+    Steps
+    -----
+    1. **PrefixAgent**       – produce the ``prefixes:`` block.
+    2. **EntityAgent**       – produce ``mappings:`` with data properties
+       (no joins between mappings).
+    3. **Assemble**          – merge prefixes + entities into intermediate
+       YARRRML.
+    4. **RelationshipAgent** – add join / object-property PO entries to
+       connect the mappings.
+    5. **Normalise**         – fix CSV source paths in the final output.
+
+    Parameters
+    ----------
+    state : dict
+        The full pipeline ``AgentState``.
+
+    Returns
+    -------
+    dict
+        ``prefixes_output``  – raw PrefixAgent output
+        ``entity_yarrrml``   – raw EntityAgent output
+        ``yarrrml_output``   – final assembled YARRRML (with relationships)
+    """
+    csv_path = state["csv_path"]
+    csv_source = f"{csv_path}~csv"
+    csv_name = os.path.basename(csv_path)
+
+    # Attempt number for per-attempt debug files
+    attempt_num = state.get("retry_count", 0) + 1
+    run_dir = state.get("run_dir", "data/output/debug")
+    debug_dir = os.path.join(run_dir, "debug")
+    os.makedirs(debug_dir, exist_ok=True)
+
+    DEBUG_MODE = os.getenv("DEBUG_PIPELINE", "true").lower() == "true"
+
+    # ── Steps 1-4: LLM generation ─────────────────────────────────
+    # Default: prefix -> entity -> relationship sub-agents. The single-prompt variants exist only
+    # for experiments (PIPELINE_MODE=single_agent, NO_SUBAGENTS=1); everything from step 5 on
+    # (deterministic repairs) is shared by all variants.
+    from config.settings import ablation, pipeline_mode
+    current_entity_plan = state.get("schema_alignment", {}).get("entity_plan", "")
+    if pipeline_mode() == "single_agent" or ablation("NO_SUBAGENTS"):
+        from agents.single_agent import call_single_agent
+        use_plan = pipeline_mode() != "single_agent"
+        print(f"    [Coordinator] Single-prompt generation "
+              f"({'NO_SUBAGENTS: with planning outputs' if use_plan else 'single-agent baseline'})...")
+        prefixes_output, entity_output = "", ""
+        final_yarrrml = call_single_agent(state, use_plan=use_plan)
+        with open(os.path.join(debug_dir, f"attempt_{attempt_num}_single_prompt.yaml"), "w") as f:
+            f.write(final_yarrrml)
+    else:
+        prefixes_output, entity_output, final_yarrrml, current_entity_plan = _generate_with_subagents(
+            state, debug_dir, attempt_num, DEBUG_MODE)
 
     # ── Step 5: Normalise source paths ────────────────────────────
     from tools.source_profiler import is_nested, profile_from_state, resolve_mapping_sources

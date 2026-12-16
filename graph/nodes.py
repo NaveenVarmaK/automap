@@ -472,6 +472,9 @@ def schema_agent_node(state):
         except Exception:
             unique_cols = []
         raw_schema["unique_columns"] = unique_cols
+        # The file name is often the only hint at what a row is (student.csv: ID, Name -> a person, not a
+        # city); multi-file input already names its sources after the files. Deterministic, data-agnostic.
+        raw_schema["source_file"] = os.path.basename(state["csv_path"])
         try:
             profile_dict = profile_input(state["csv_path"]).to_dict()
         except Exception:
@@ -482,18 +485,30 @@ def schema_agent_node(state):
         profile = profile_input(state["csv_path"], sources_dir)
         raw_schema = profile_schema_raw(profile)
         profile_dict = profile.to_dict()
-        print(f"  [Schema] {input_format.upper()} input: {len(profile.sources)} logical source(s) "
-              f"({', '.join(f'{s.id}={s.iterator}' for s in profile.sources)}); "
-              f"normalised copy: {profile.sources[0].path}")
+        if input_format == "multicsv":
+            print(f"  [Schema] MULTI-CSV input: {len(profile.sources)} file(s) "
+                  f"({', '.join(f'{s.id}: {s.records} rows' for s in profile.sources)}); "
+                  f"{len(profile.foreign_keys)} foreign key(s) detected "
+                  f"({sum(fk['name_match'] for fk in profile.foreign_keys)} by name)")
+        else:
+            print(f"  [Schema] {input_format.upper()} input: {len(profile.sources)} logical source(s) "
+                  f"({', '.join(f'{s.id}={s.iterator}' for s in profile.sources)}); "
+                  f"normalised copy: {profile.sources[0].path}")
         try:
             import json as _json
+            os.makedirs(sources_dir, exist_ok=True)
             with open(os.path.join(sources_dir, "input_profile.json"), "w") as fh:
                 _json.dump(profile_dict, fh, indent=2, default=str)
         except Exception:
             pass
 
-    # 3. Semantic understanding (The Agent)
-    analysis = call_schema_llm(raw_schema)
+    # 3. Semantic understanding (The Agent) — not part of the single-agent baseline,
+    #    which only gets the deterministic profile above.
+    from config.settings import pipeline_mode
+    if pipeline_mode() == "single_agent":
+        analysis = "(skipped: single-agent baseline)"
+    else:
+        analysis = call_schema_llm(raw_schema)
 
     # 3. Update State
     return {
@@ -605,6 +620,15 @@ def schema_alignment_node(state):
     Detects hierarchical patterns (is_part_of, parent-child, etc.)
     and determines whether multi-node mappings are needed.
     """
+    from config.settings import ablation
+    if ablation("NO_SCHEMA_ALIGNMENT"):
+        print("  [Schema Alignment] SKIPPED (NO_SCHEMA_ALIGNMENT) — mapper plan goes straight to generation.")
+        return {
+            # multi_node is decided later from the number of entity mappings (yarrrml_coordinator)
+            "schema_alignment": {"entity_plan": "", "multi_node": False, "skipped": True},
+            "alignment_changed": False,
+            "messages": ["Schema Alignment: skipped (ablation NO_SCHEMA_ALIGNMENT)."],
+        }
     print("  [Schema Alignment] Analysing ontology for entity structure...")
     result = call_schema_alignment_agent(state)
     multi = result.get("multi_node", False)
@@ -836,6 +860,15 @@ def _dedup_po_entries(yarrrml_str: str) -> tuple[str, list[str]]:
         return yarrrml_str, []
 
 
+def _generation_label() -> str:
+    from config.settings import ablation, pipeline_mode
+    if pipeline_mode() == "single_agent":
+        return "single-agent baseline: one prompt"
+    if ablation("NO_SUBAGENTS"):
+        return "single prompt with planning outputs (NO_SUBAGENTS)"
+    return "prefix → entity → relationship"
+
+
 def yarrrml_coordinator_node(state):
     """Orchestrate YARRRML generation via three specialised sub-agents
     (PrefixAgent, EntityAgent, RelationshipAgent) and apply
@@ -866,6 +899,11 @@ def yarrrml_coordinator_node(state):
     yarrrml, brace_fixed = _fix_bare_brace_subjects(yarrrml)
     if brace_fixed:
         print("    [Coordinator] Fixed bare {col} brace templates → $(col)")
+
+    # ── [p, $(col)@en, ...] -> [p, $(col), en~lang] (language tag written as a suffix) ──
+    yarrrml, lang_fixed = _fix_language_suffix(yarrrml)
+    if lang_fixed:
+        print(f"    [Coordinator] Fixed {lang_fixed} language tag(s) written as $(col)@tag → tag~lang")
 
     # ── Replace http://example.com/ subjects with real ontology prefix ──
     yarrrml, excom_fixed = _fix_example_com_subjects(yarrrml)
@@ -989,7 +1027,7 @@ def yarrrml_coordinator_node(state):
         "alignment_changed": False,
         "retry_count": current_retries + 1,
         "feedback": "",
-        "messages": [f"Coordinator: Generated attempt #{attempt_num} (prefix → entity → relationship)"]
+        "messages": [f"Coordinator: Generated attempt #{attempt_num} ({_generation_label()})"]
     }
 
 
@@ -1054,6 +1092,19 @@ def _fix_example_com_subjects(yarrrml_str: str) -> tuple[str, bool]:
         result.append(line)
 
     return "\n".join(result), changed
+
+
+_LANG_SUFFIX = re.compile(
+    r'\[(\s*[^,\[\]]+?\s*),\s*\$\(([^)]+)\)@([A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*)\s*(?:,\s*[^\],]*)?\]')
+
+
+def _fix_language_suffix(yarrrml_str: str) -> tuple[str, int]:
+    """`[p, $(col)@en, xsd:string]` -> `[p, $(col), en~lang]`.
+
+    LLMs write language tags as a suffix of the reference, which YARRRML reads as a template literal
+    ("London@en", a plain string). The YARRRML form is `lang~lang` as the third item. Only the exact
+    pattern reference + @tag is rewritten; nothing else changes."""
+    return _LANG_SUFFIX.subn(lambda m: f"[{m.group(1).strip()}, $({m.group(2)}), {m.group(3)}~lang]", yarrrml_str)
 
 
 def _fix_bare_brace_subjects(yarrrml_str: str) -> tuple[str, bool]:
@@ -1258,6 +1309,8 @@ def refiner_agent_node(state):
     result: dict = {
         "predicate_conflict_cols": conflict_cols,
         "injected_column_constraints": injected_constraints,
+        "vocab_error_counts": state.get("vocab_error_counts", {}),
+        "vocab_advisories": state.get("vocab_advisories", []),
     }
 
     # Propagate auto-fixed YARRRML into the state so the next stage

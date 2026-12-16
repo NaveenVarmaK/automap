@@ -124,4 +124,5 @@ Generate the prefixes: block now.
 
     # ── Free-text fallback ────────────────────────────────────────
     response = llm.invoke(messages)
-    return _strip_markdown(response.content.strip())
+    from config.llm_output import extract_block
+    return _strip_markdown(extract_block(response.content, ("prefixes:",), "PrefixAgent").strip())

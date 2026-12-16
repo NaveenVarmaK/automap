@@ -192,8 +192,11 @@ def call_entity_agent(state: dict) -> str:
     # Truncate large inputs to prevent prompt from exceeding context/timeout
     MAX_ONTOLOGY = 4000
     MAX_MAPPING = 2000
-    if len(ontology) > MAX_ONTOLOGY:
-        ontology = ontology[:MAX_ONTOLOGY] + "\n... (truncated)"
+    # Unchanged when the (truncated) text still shows the ontology's terms; otherwise a compact vocabulary
+    # (tools/ontology_context.py). ONTOLOGY_CONTEXT=raw restores the plain truncation everywhere.
+    from tools.ontology_context import ontology_for_prompt
+    ontology_full = ontology
+    ontology = ontology_for_prompt(state, ontology_full, MAX_ONTOLOGY, "entity_builder")
     if len(mapping) > MAX_MAPPING:
         mapping = mapping[:MAX_MAPPING] + "\n... (truncated)"
 
@@ -203,7 +206,8 @@ def call_entity_agent(state: dict) -> str:
     is_multi_node = alignment.get("multi_node", False)
 
     # Competency Questions
-    cqs = state.get("competency_questions", [])
+    from config.settings import guidance_cqs
+    cqs = guidance_cqs(state)  # empty under NO_CQ_GUIDANCE
     cq_section = ""
     if cqs:
         cq_list = "\n".join(f"  - {q}" for q in cqs)
@@ -240,9 +244,8 @@ DATA SOURCES:
 
 {nested_mapping_guide(_profile)}
 """
-        _keys = [f"  - source {s.id}: " + (", ".join(f"$({f})" for f in s.unique_fields[:3])
-                                            or f"no unique field — use $({s.link_fields[0]})")
-                 for s in (_profile.sources if _profile else [])]
+        from tools.source_profiler import source_key_hint
+        _keys = [f"  - source {s.id}: {source_key_hint(s)}" for s in (_profile.sources if _profile else [])]
         pk_hint_section = "\n### IDENTIFIER FIELDS PER SOURCE (unique per record — use in subject templates):\n" \
                           + "\n".join(_keys) + "\n"
     if csv_columns and not nested:
@@ -492,7 +495,7 @@ Only the SUBJECT templates must use the {_pfx}: prefix.
         # Keep only essentials: columns, PK hint, reduced alignment plan, top-3 failing CQs
         alignment_section_trimmed = alignment_section[:1200] + "\n... (truncated)" if len(alignment_section) > 1200 else alignment_section
         feedback_trimmed = feedback_section[:800] + "\n... (truncated)" if len(feedback_section) > 800 else feedback_section
-        ontology_trimmed = ontology[:1500] + "\n... (truncated)" if len(ontology) > 1500 else ontology
+        ontology_trimmed = ontology_for_prompt(state, ontology_full, 1500, "entity_builder_retry")
         human_prompt = f"""{base_uri_section}{csv_column_section}
 {pk_hint_section}
 {alignment_section_trimmed}
@@ -535,5 +538,6 @@ Generate the mappings: block now.
     result = ""
     for chunk in llm.stream(messages):
         result += chunk.content
-    return _strip_markdown(result.strip())
+    from config.llm_output import extract_block
+    return _strip_markdown(extract_block(result, ("mappings:",), "EntityAgent").strip())
 

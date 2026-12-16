@@ -28,3 +28,6 @@ scripts/.env
 
 # Keep the example template committed
 !.env.example
+
+# downloaded owl:imports (tools/vocab_check.py, VOCAB_IMPORTS=fetch)
+data/cache/

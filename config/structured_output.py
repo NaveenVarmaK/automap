@@ -124,3 +124,20 @@ def mappings_to_yaml(output: MappingsOutput) -> str:
     return "\n".join(lines)
 
 
+
+
+# ────────────────────────────────────────────────────────────────────
+# Whole document (single-prompt generation: PIPELINE_MODE=single_agent / NO_SUBAGENTS)
+# ────────────────────────────────────────────────────────────────────
+
+class YarrrmlOutput(BaseModel):
+    """A complete YARRRML document: ``prefixes:`` + ``mappings:``."""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    prefixes: dict[str, str] = PrefixesOutput.model_fields["prefixes"]
+    mappings: dict[str, MappingBlock] = MappingsOutput.model_fields["mappings"]
+
+
+def yarrrml_to_yaml(output: YarrrmlOutput) -> str:
+    return (prefixes_to_yaml(PrefixesOutput(prefixes=output.prefixes)) + "\n\n"
+            + mappings_to_yaml(MappingsOutput(mappings=output.mappings)) + "\n")

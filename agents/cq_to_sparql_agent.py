@@ -530,6 +530,8 @@ Generate the ASK SPARQL query now."""
     ])
 
     raw = response.content if hasattr(response, "content") else str(response)
+    from config.llm_output import extract_block
+    raw = extract_block(raw, ("PREFIX", "ASK", "SELECT", "prefix", "ask", "select"), "CQ->SPARQL")
     sparql = _extract_sparql_from_response(raw)
     sparql = _fix_typed_numeric_literals(sparql)
     sparql = _inject_prefix_declarations(sparql, yarrrml_prefix_map or {})

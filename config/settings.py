@@ -14,6 +14,9 @@ ROLE_MODEL_ENV = {
     "prefix_agent": "LLM_MODEL_YARRRML",
     "entity_builder": "LLM_MODEL_YARRRML",
     "relationship_linker": "LLM_MODEL_YARRRML",
+    # experiment-only generators share the YARRRML generators' model and temperature
+    "single_agent": "LLM_MODEL_YARRRML",
+    "single_prompt_generator": "LLM_MODEL_YARRRML",
     "cq_validator": "LLM_MODEL_CQ",
     "refiner": "LLM_MODEL_REFINER",
 }
@@ -26,6 +29,8 @@ ROLE_TEMPERATURE_ENV = {
     "prefix_agent": "LLM_TEMP_YARRRML",
     "entity_builder": "LLM_TEMP_YARRRML",
     "relationship_linker": "LLM_TEMP_YARRRML",
+    "single_agent": "LLM_TEMP_YARRRML",
+    "single_prompt_generator": "LLM_TEMP_YARRRML",
     "cq_validator": "LLM_TEMP_CQ",
     "refiner": "LLM_TEMP_REFINER",
 }
@@ -41,6 +46,8 @@ DEFAULT_TEMPERATURES = {
     "prefix_agent": 0.2,
     "entity_builder": 0.3,
     "relationship_linker": 0.3,
+    "single_agent": 0.3,
+    "single_prompt_generator": 0.3,
     "cq_validator": 0.2,
     "refiner": 0.2,
 }
@@ -73,6 +80,56 @@ RETRY_LOGIC_MAX  = _int_env("RETRY_LOGIC_MAX",   6)
 RETRY_SHACL_MAX  = _int_env("RETRY_SHACL_MAX",   3)
 RETRY_CQ_MAX     = _int_env("RETRY_CQ_MAX",       3)
 
+# ── Experiment switches (ablations + baselines) ─────────────────────────────
+# All OFF by default: a normal run is the full Automap pipeline, unchanged.
+# They exist only to produce the comparison runs for the paper. Read at call
+# time (not import time), so evaluation/run_experiment.py can set them per run.
+#
+#   PIPELINE_MODE=full           (default) the multi-agent pipeline
+#   PIPELINE_MODE=single_agent   baseline: ONE prompt writes the whole YARRRML from the raw
+#                                inputs (no schema/mapper/alignment agents, no sub-agents);
+#                                same validators, feedback, retry caps and deterministic repairs
+#
+#   NO_SCHEMA_ALIGNMENT=1  skip the schema-alignment agent (entity plan); mapper plan goes straight on
+#   NO_CQ_GUIDANCE=1       CQs are not shown to the generation prompts
+#   NO_CQ_FEEDBACK=1       CQs are still validated and reported, but failures never trigger a retry
+#   NO_LOGIC_REFINER=1     skip the logic refiner (deterministic checks + LLM review); syntax -> KG
+#   NO_DEEP_RETRY=1        CQ retries never re-enter schema alignment
+#   NO_SUBAGENTS=1         prefix/entity/linker sub-agents replaced by one prompt (planning agents kept)
+#   NO_VOCAB_CHECK=1       skip the ontology vocabulary check (VOCAB_ERROR) in the logic refiner
+#   SINGLE_PASS=1          one generation, no retries; a mapping that fails the logic check is
+#                          materialised anyway and evaluated as-is (a syntax failure ends the run)
+
+ABLATION_FLAGS = ("NO_SCHEMA_ALIGNMENT", "NO_CQ_GUIDANCE", "NO_CQ_FEEDBACK", "NO_LOGIC_REFINER",
+                  "NO_DEEP_RETRY", "NO_SUBAGENTS", "NO_VOCAB_CHECK", "SINGLE_PASS",
+                  # experimental, off by default: the deterministic entity planner gets the ontology file itself.
+                  # Historically it was handed the ontology scout's summary, found no classes and always fell
+                  # back to the LLM planner (which is what all reported runs used).
+                  "DETERMINISTIC_PLANNER")
+PIPELINE_MODES = ("full", "single_agent")
+
+
+def ablation(name: str) -> bool:
+    """True when experiment switch `name` (one of ABLATION_FLAGS) is on."""
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def pipeline_mode() -> str:
+    mode = os.getenv("PIPELINE_MODE", "full").strip().lower().replace("-", "_")
+    if mode not in PIPELINE_MODES:
+        raise ValueError(f"PIPELINE_MODE={mode!r}: expected one of {PIPELINE_MODES}")
+    return mode
+
+
+def experiment_config() -> dict:
+    """The active mode + switches (stamped into run_manifest.json)."""
+    return {"pipeline_mode": pipeline_mode(), **{f.lower(): ablation(f) for f in ABLATION_FLAGS}}
+
+
+def guidance_cqs(state: dict) -> list:
+    """CQs that may be shown to generation prompts (empty under NO_CQ_GUIDANCE)."""
+    return [] if ablation("NO_CQ_GUIDANCE") else list(state.get("competency_questions") or [])
+
 # Per-role timeout defaults (seconds).  Capped at 280s to stay under
 # LM Studio's hard 300s server-side timeout.  Override globally with
 # the LLM_TIMEOUT env var.
@@ -84,6 +141,8 @@ DEFAULT_TIMEOUTS = {
     "prefix_agent": 120,
     "entity_builder": 280,
     "relationship_linker": 280,
+    "single_agent": 280,
+    "single_prompt_generator": 280,
     "cq_validator": 280,
     "refiner": 280,
 }
@@ -161,13 +220,37 @@ def get_llm(role: str | None = None):
     # ── Build the ChatOpenAI instance per provider ───────────────
 
     def _build_client(base_url: str, api_key: str, model: str) -> ChatOpenAI:
-        """Shared constructor."""
+        """Shared constructor. Every client logs its calls to <run_dir>/telemetry/llm_calls.jsonl."""
+        from config.telemetry import llm_callbacks
+
+        extra: dict = {}
+        seed = os.getenv("LLM_SEED")
+        if seed not in (None, ""):
+            extra["seed"] = int(seed)
+        # Cap on output tokens (reasoning included): stops runaway generations (one linker call produced 82k
+        # tokens / 18 min on GTFS) without touching normal calls (largest seen: ~13k). 0 = no cap.
+        max_tokens = _int_env("LLM_MAX_TOKENS", 32000)
+        if max_tokens > 0:
+            extra["max_tokens"] = max_tokens
+        # Provider-specific request options as JSON, e.g. LLM_EXTRA_BODY='{"enable_thinking": false}' to switch
+        # off long "thinking" on Qwen3-style models where the provider supports it. Not set by default.
+        extra_body = os.getenv("LLM_EXTRA_BODY", "").strip()
+        if extra_body:
+            import json as _json
+            try:
+                extra["extra_body"] = _json.loads(extra_body)
+            except ValueError:
+                print(f"  [WARN] LLM_EXTRA_BODY is not valid JSON, ignored: {extra_body[:80]}")
         return ChatOpenAI(
             base_url=base_url,
             api_key=api_key,
             model=model,
             temperature=temperature,
             timeout=timeout,
+            # token usage is also reported for streamed calls (the refiner streams)
+            stream_usage=os.getenv("LLM_STREAM_USAGE", "1") != "0",
+            callbacks=llm_callbacks(role, model, temperature),
+            **extra,
         )
 
     if provider == "lm_studio":
@@ -239,6 +322,12 @@ def get_llm_metadata() -> dict:
         "prefix_agent", "entity_builder", "relationship_linker",
         "cq_validator", "refiner",
     ]
+    mode = pipeline_mode()
+    if mode == "single_agent":
+        roles = ["single_agent", "cq_validator", "refiner"]
+    elif ablation("NO_SUBAGENTS"):
+        roles = [r for r in roles if r not in ("prefix_agent", "entity_builder", "relationship_linker")]
+        roles.append("single_prompt_generator")
 
     # Determine the effective default model (accounts for COMET_MODEL)
     effective_default = _resolve_model_for_role(None)
