@@ -88,7 +88,9 @@ def load_runs() -> list[dict]:
                 man = json.load(f)
         exp = man.get("experiment", {}) or {}
         r["_commit"] = (man.get("git") or {}).get("commit", "")
-        r["_diff"] = (man.get("git") or {}).get("diff_sha256", "")
+        git = man.get("git") or {}
+        # code-only fingerprint when available (older manifests: whole-repo diff, which also changes with .env)
+        r["_diff"] = git.get("code_diff_sha256") if "code_diff_sha256" in git else git.get("diff_sha256", "")
         r["cq_set"] = r.get("cq_set") or exp.get("cq_set") or ""
         r["_cq_file"] = exp.get("cq_file") or ""
         r["_time"] = run_time(rid)

@@ -427,6 +427,34 @@ def _retry_cap(layer: str) -> int | None:
             "shacl": settings.RETRY_SHACL_MAX, "cq": settings.RETRY_CQ_MAX}.get(layer)
 
 
+def failure_signature(node: str, out: dict) -> tuple[str | None, bool | None, frozenset]:
+    """(layer, passed, signatures of the BLOCKING errors) of a validator node's output; passed=None when the
+    node did not validate anything (SHACL skipped, no CQs). Used to detect a loop that is stuck: the same
+    failure twice in a row. Works whether or not telemetry is enabled."""
+    layer = LAYER_OF_NODE.get(node)
+    if layer is None or layer == "materialization":
+        return layer, None, frozenset()
+    fb = str((out or {}).get("feedback", "") or "")
+    if layer == "syntax":
+        passed = fb.startswith("PASSED")
+        errors = [] if passed else _syntax_errors(fb)
+    elif layer == "logic":
+        passed = "APPROVED" in fb and "LOGIC_ERROR" not in fb
+        errors = [] if passed else _logic_errors(fb)
+    elif layer == "shacl":
+        if "SHACL_SKIP" in fb or not fb:
+            return layer, None, frozenset()
+        passed = "SHACL_PASSED" in fb
+        errors = [] if passed else _shacl_errors(out, fb)
+    else:
+        results = (out or {}).get("sparql_validation_results") or []
+        if not results:
+            return layer, None, frozenset()
+        errors = _cq_errors(results)
+        passed = not errors
+    return layer, passed, frozenset(e["signature"] for e in errors)
+
+
 def _record_validation(node: str, state: dict, out: dict, info: dict, seq: int) -> None:
     layer = LAYER_OF_NODE[node]
     fb = str(out.get("feedback", "") or "")
@@ -561,6 +589,17 @@ def _lm_studio_models(models: set[str]) -> dict:
             for d in data if d.get("id") in models}
 
 
+CODE_PATHS = ("agents", "config", "graph", "evaluation", "tools", "scripts", "main.py", "data/checkpoints.py",
+              # viewers and post-hoc analysis never influence a run: editable while a batch is running
+              ":(exclude)tools/run_dashboard.py", ":(exclude)tools/dashboard.py",
+              ":(exclude)evaluation/analyze_revision.py")
+
+
+def code_changes() -> str:
+    """Uncommitted diff of the code that produces and scores the runs (file-mode changes ignored)."""
+    return _git("-c", "core.fileMode=false", "diff", "HEAD", "--", *CODE_PATHS) or ""
+
+
 def write_manifest(rdir: str, state: dict | None = None, argv: list[str] | None = None,
                    cli: dict | None = None, extra: dict | None = None) -> str | None:
     if not enabled() or not rdir:
@@ -573,6 +612,7 @@ def write_manifest(rdir: str, state: dict | None = None, argv: list[str] | None 
     cqs = state.get("competency_questions") or []
     status = _git("status", "--porcelain", "--untracked-files=no")
     diff = _git("diff", "HEAD")
+    code_diff = code_changes()
     manifest = {
         "run_id": os.path.basename(os.path.abspath(rdir)),
         "created_at": _now(),
@@ -580,7 +620,11 @@ def write_manifest(rdir: str, state: dict | None = None, argv: list[str] | None 
         "cli": cli or {},
         "git": {"commit": _git("rev-parse", "HEAD"), "branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
                 "dirty": bool(status),
-                "diff_sha256": hashlib.sha256(diff.encode()).hexdigest()[:16] if diff else None},
+                "diff_sha256": hashlib.sha256(diff.encode()).hexdigest()[:16] if diff else None,
+                # uncommitted changes to the pipeline / evaluation code only (no data, .env or file modes):
+                # runs with code_dirty=false all used exactly the committed code
+                "code_dirty": bool(code_diff),
+                "code_diff_sha256": hashlib.sha256(code_diff.encode()).hexdigest()[:16] if code_diff else None},
         "environment": {"python": sys.version.split()[0], "platform": platform.platform(),
                         "hostname": platform.node(), "packages": _packages()},
         "llm": {**llm, "seed": os.getenv("LLM_SEED"), "provider_url": os.getenv("LM_STUDIO_URL"),

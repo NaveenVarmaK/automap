@@ -15,10 +15,39 @@ from graph.nodes import (
 )
 from langgraph.checkpoint.memory import MemorySaver
 from config.settings import (
-    RETRY_SYNTAX_MAX, RETRY_LOGIC_MAX, RETRY_SHACL_MAX, RETRY_CQ_MAX, ablation, pipeline_mode,
+    RETRY_SYNTAX_MAX, RETRY_LOGIC_MAX, RETRY_SHACL_MAX, RETRY_CQ_MAX, LOOP_STUCK_LIMIT, ablation, pipeline_mode,
 )
 from config.telemetry import instrument_node
 import os
+
+
+def _track_progress(name, fn):
+    """Wrap a validator node: remember its failure signatures and count identical consecutive failures."""
+    from config.telemetry import LAYER_OF_NODE, failure_signature
+    if name not in LAYER_OF_NODE:
+        return fn
+
+    def wrapped(state):
+        out = fn(state)
+        if not isinstance(out, dict):
+            return out
+        layer, passed, sigs = failure_signature(name, out)
+        if layer is None or passed is None:
+            return out
+        fails = dict(state.get("fail_signatures") or {})
+        counts = dict(state.get("stuck_counts") or {})
+        if passed:
+            fails.pop(layer, None)
+            counts[layer] = 0
+        else:
+            previous = fails.get(layer)
+            same = bool(sigs) and previous is not None and set(previous) == set(sigs)
+            counts[layer] = counts.get(layer, 0) + 1 if same else 0
+            fails[layer] = sorted(sigs)
+        return {**out, "fail_signatures": fails, "stuck_counts": counts}
+
+    wrapped.__name__ = getattr(fn, "__name__", name)
+    return wrapped
 
 
 def _is_network_error(exc: BaseException) -> bool:
@@ -48,6 +77,7 @@ def build_rml_graph():
     workflow = StateGraph(AgentState)
 
     def add_node(name, fn):
+        fn = _track_progress(name, fn)
         # every node is timed and its LLM calls / validation verdicts logged (config/telemetry.py);
         # a network timeout or dropped connection to the LLM provider re-runs the node instead of
         # crashing the whole run (a long batch will meet such errors)
@@ -68,6 +98,15 @@ def build_rml_graph():
     # Deterministic SPARQL-based CQ validation on the materialized KG
     add_node("sparql_validate_cqs", sparql_cq_validator_node)
 
+    def stuck(state, layer):
+        if LOOP_STUCK_LIMIT <= 0:
+            return False
+        if (state.get("stuck_counts") or {}).get(layer, 0) >= LOOP_STUCK_LIMIT:
+            print(f"    [Loop] {layer}: the same failure as the previous attempt — further retries would "
+                  f"repeat it, stopping this loop")
+            return True
+        return False
+
     # --- Routing Functions ---
     # Switches are read on every decision, so a batch runner can change them between runs.
     def syntax_check_routing(state):
@@ -75,8 +114,8 @@ def build_rml_graph():
         retries = state.get("retry_count", 0)
         if "SYNTAX_ERROR" in feedback:
             # SINGLE_PASS: nothing translatable to materialise -> the run ends without a KG
-            if ablation("SINGLE_PASS") or retries >= RETRY_SYNTAX_MAX:
-                return END
+            if ablation("SINGLE_PASS") or retries >= RETRY_SYNTAX_MAX or stuck(state, "syntax"):
+                return END      # a KG produced earlier in the run (if any) is kept and evaluated
             return "generate_yarrrml"
         return "generate_kg" if ablation("NO_LOGIC_REFINER") else "refine_logic"
 
@@ -86,8 +125,10 @@ def build_rml_graph():
         if "LOGIC_ERROR" in feedback:
             if ablation("SINGLE_PASS"):
                 return "generate_kg"  # no repair: materialise what was generated and evaluate it
-            if retries >= RETRY_LOGIC_MAX:
-                return END
+            if retries >= RETRY_LOGIC_MAX or stuck(state, "logic"):
+                # budget spent or no progress: materialise the current mapping rather than ending without a
+                # KG; when a KG already exists from an earlier attempt, keep that one
+                return END if state.get("rdf_output") else "generate_kg"
             return "generate_yarrrml"
         return "generate_kg"
 
@@ -101,7 +142,7 @@ def build_rml_graph():
         fb = state.get("feedback", "")
         retries = state.get("retry_count", 0)
         if "SHACL_ERROR" in fb:
-            if ablation("SINGLE_PASS") or retries >= RETRY_SHACL_MAX:
+            if ablation("SINGLE_PASS") or retries >= RETRY_SHACL_MAX or stuck(state, "shacl"):
                 # Retry cap reached (or no retries allowed) — accept current KG and move on
                 return "sparql_validate_cqs"
             return "generate_yarrrml"
@@ -116,6 +157,8 @@ def build_rml_graph():
             if ablation("SINGLE_PASS") or ablation("NO_CQ_FEEDBACK"):
                 # CQs were validated and reported, but failures do not trigger a retry
                 return END
+            if stuck(state, "cq"):
+                return END      # the same CQs fail as before: accept the current KG
             if cq_sparql_retries >= RETRY_CQ_MAX:
                 print(
                     f"    [SPARQL CQ Validator] Retry cap ({RETRY_CQ_MAX}) reached "

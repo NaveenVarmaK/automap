@@ -82,6 +82,10 @@ RETRY_SYNTAX_MAX = _int_env("RETRY_SYNTAX_MAX", 10)
 RETRY_LOGIC_MAX  = _int_env("RETRY_LOGIC_MAX",   6)
 RETRY_SHACL_MAX  = _int_env("RETRY_SHACL_MAX",   3)
 RETRY_CQ_MAX     = _int_env("RETRY_CQ_MAX",       3)
+# A loop is "stuck" when a retry ends with exactly the same failures as the attempt before (same error
+# signatures). Further retries then almost never help (the same prompt gives the same answer), so the loop
+# stops after LOOP_STUCK_LIMIT identical repeats (1 = stop at the second identical failure; 0 = off).
+LOOP_STUCK_LIMIT = _int_env("LOOP_STUCK_LIMIT",   1)
 
 # ── Experiment switches (ablations + baselines) ─────────────────────────────
 # All OFF by default: a normal run is the full Automap pipeline, unchanged.

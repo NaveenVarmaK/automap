@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import glob
 import json
 import os
 import sys
@@ -509,6 +510,8 @@ def run_all(
     filter_llm: str | None = None,
     configs: list[str] | None = None,
     cq_set: str = "blinded",
+    resume: bool = False,
+    dry_run: bool = False,
 ) -> list[dict]:
     """Run the (dataset × LLM × configuration × repeat) experiment matrix."""
     configs = configs or ["full"]
@@ -537,7 +540,23 @@ def run_all(
         print(f"[ERROR] Unknown LLM '{filter_llm}'. Available: {list(LLM_CONFIGS.keys())}")
         return []
 
-    total_runs = len(datasets) * len(llms) * len(configs) * repeat
+    # Plan: repeats are the OUTER loop, so if a batch stops early (budget, interruption) every
+    # dataset x configuration has the same number of finished runs.
+    plan = [(run_num, ds_name, ds_cfg, llm_name, llm_env, config_name)
+            for run_num in range(repeat)
+            for (ds_name, ds_cfg), (llm_name, llm_env), config_name in product(datasets.items(), llms.items(), configs)]
+    done = completed_runs() if resume else set()
+    # key on the CQ set actually used (a dataset without blinded CQs falls back to original/auto)
+    todo = [p for p in plan if (p[1], p[5], resolve_cq_set(p[2], cq_set)[0], p[0]) not in done]
+    if resume:
+        print(f"[resume] {len(plan) - len(todo)} of {len(plan)} planned run(s) already finished on this commit; "
+              f"{len(todo)} to run")
+    if dry_run:
+        for run_num, ds_name, _, llm_name, _, config_name in todo:
+            print(f"  would run: {ds_name:28s} {config_name:26s} "
+                  f"cq_set={resolve_cq_set(datasets[ds_name], cq_set)[0]:8s} repeat {run_num + 1}")
+        return []
+    total_runs = len(todo)
     all_metrics: list[dict] = []
 
     log_dir = "data/experiments"
@@ -548,10 +567,8 @@ def run_all(
     )
 
     current = 0
-    for (ds_name, ds_cfg), (llm_name, llm_env), config_name in product(
-        datasets.items(), llms.items(), configs
-    ):
-        for run_num in range(repeat):
+    for run_num, ds_name, ds_cfg, llm_name, llm_env, config_name in todo:
+        if True:
             current += 1
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             run_tag = f"{ds_name}__{llm_name}__{config_name}__run{run_num}__{ts}"
@@ -576,12 +593,57 @@ def run_all(
                 }
                 all_metrics.append(err)
                 print(f"  [ERROR] Crashed: {exc}")
+                if is_quota_error(exc):
+                    _write_csv(log_path, all_metrics)
+                    print("\n[STOPPED] The LLM provider reports insufficient credit/quota. Top up, then rerun the "
+                          "same command with --resume: finished runs are skipped.")
+                    raise QuotaExhausted(str(exc)) from exc
 
             # Append-safe CSV write after every run
             _write_csv(log_path, all_metrics)
 
     print(f"\n[DONE] All experiments complete.  Log -> {log_path}")
     return all_metrics
+
+
+class QuotaExhausted(RuntimeError):
+    """The provider refused further calls for lack of credit; the batch stops (exit code 3)."""
+
+
+def is_quota_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "insufficient_user_quota" in text or "insufficient_quota" in text or \
+        ("quota" in text and ("403" in text or "429" in text or "permissiondenied" in text))
+
+
+def completed_runs() -> set[tuple]:
+    """(dataset, config, cq_set, repeat) of runs finished on the CURRENT commit with unmodified code.
+
+    Finished = evaluated (metrics.json written): a run that ended without a KG is a valid result and is not
+    repeated; a crashed run (provider error, quota, interruption) is. Runs from another commit or with
+    uncommitted code changes never count, so a resumed batch stays on one code version."""
+    from config.telemetry import _git
+    head = _git("rev-parse", "HEAD")
+    out = set()
+    for mp in glob.glob(os.path.join("data", "experiments", "*", "run_manifest.json")):
+        run_dir = os.path.dirname(mp)
+        if not os.path.exists(os.path.join(run_dir, "metrics.json")):
+            continue
+        try:
+            with open(mp, encoding="utf-8") as f:
+                man = json.load(f)
+            with open(os.path.join(run_dir, "metrics.json"), encoding="utf-8") as f:
+                met = json.load(f)
+        except (OSError, ValueError):
+            continue
+        git = man.get("git") or {}
+        if git.get("commit") != head or git.get("code_dirty", True):
+            continue
+        if met.get("error") and not met.get("crashed_after_kg"):
+            continue
+        exp = man.get("experiment") or {}
+        out.add((exp.get("dataset"), exp.get("config"), exp.get("cq_set") or "", exp.get("repeat")))
+    return out
 
 
 def _load_cqs(path: str) -> list[str]:
@@ -648,6 +710,9 @@ Examples:
         help="LLM preset (default: env = the models in .env). 'all' runs every preset. "
              f"Available: {list(LLM_CONFIGS.keys())}",
     )
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip runs already finished on this commit (same dataset, config, CQ set, repeat).")
+    parser.add_argument("--dry-run", action="store_true", help="List the runs that would be executed, then exit.")
     parser.add_argument(
         "--cq-set", default="blinded", choices=list(CQ_SETS),
         help="Guidance CQs: blinded (LLM of another family, blind to the gold; default), original (the "
@@ -671,14 +736,12 @@ Examples:
     print(f"Guidance CQs:      {args.cq_set}")
     print()
 
-    run_all(
-        levels=sorted(args.levels),
-        repeat=args.repeat,
-        filter_dataset=args.dataset,
-        filter_llm=args.llm,
-        configs=args.configs,
-        cq_set=args.cq_set,
-    )
+    try:
+        run_all(levels=sorted(args.levels), repeat=args.repeat, filter_dataset=args.dataset,
+                filter_llm=args.llm, configs=args.configs, cq_set=args.cq_set,
+                resume=args.resume, dry_run=args.dry_run)
+    except QuotaExhausted:
+        sys.exit(3)
 
 
 if __name__ == "__main__":

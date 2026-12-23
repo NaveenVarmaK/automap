@@ -9,7 +9,9 @@ class AgentState(TypedDict):
     input_profile: dict                    # logical sources of the input (tools/source_profiler.py)
     ontology_path: str
     base_uri: str
-    base_uri_explicit: bool        # set by the caller: apply base_uri even when it equals the fallback
+    base_uri_explicit: bool
+    fail_signatures: dict          # layer -> sorted error signatures of its last failure (stuck detection)
+    stuck_counts: dict             # layer -> consecutive identical failures        # set by the caller: apply base_uri even when it equals the fallback
     competency_questions: list             # user-provided Competency Questions (optional)
     generated_cqs: list                    # auto-generated CQs when user provides none
     user_sparql_queries: list              # user-provided SPARQL ASK queries (optional, skips CQ→SPARQL)

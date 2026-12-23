@@ -68,7 +68,16 @@ def run_tokens(run_dir: str) -> int | None:
 
 
 def budget_from_runs(patterns: list[str]) -> tuple[int, list[str]]:
-    dirs = sorted({d for p in patterns for d in glob.glob(p) if os.path.isdir(d)})
+    """Mean tokens of the matching run folders made with the CURRENT commit and unmodified code."""
+    from config.telemetry import _git
+    head = _git("rev-parse", "HEAD")
+
+    def same_code(d):
+        man = _load(os.path.join(d, "run_manifest.json")) or {}
+        git = man.get("git") or {}
+        return git.get("commit") == head and not git.get("code_dirty", True)
+
+    dirs = sorted({d for p in patterns for d in glob.glob(p) if os.path.isdir(d) and same_code(d)})
     toks = [(d, run_tokens(d)) for d in dirs]
     toks = [(d, t) for d, t in toks if t]
     if not toks:
@@ -106,6 +115,9 @@ def run_group(dataset: str, llm: str, base_config: str, budget: int, max_n: int,
                               extra_meta={"best_of_n": {"group": group, "index": i, "budget_tokens": budget}},
                               run_num=i)   # distinct seed per candidate, otherwise the candidates are identical
         except Exception as exc:
+            if rx.is_quota_error(exc):
+                print("\n[STOPPED] Provider credit exhausted during best-of-N.")
+                raise SystemExit(3)
             print(f"  [best-of-N] candidate crashed: {exc}")
             m = {"error": str(exc)}
         rd = f"data/experiments/{tag}"
