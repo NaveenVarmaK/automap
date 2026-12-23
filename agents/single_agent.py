@@ -97,7 +97,7 @@ def _data_section(state: dict) -> str:
 
 def _base_uri_section(state: dict) -> str:
     base = state.get("base_uri") or ""
-    if not base or base.rstrip("/") == "http://example.org":
+    if not base or (base.rstrip("/") == "http://example.org" and not state.get("base_uri_explicit")):
         return ""
     if not base.startswith(("http://", "https://", "urn:")):
         base = "http://" + base
@@ -166,6 +166,20 @@ def call_single_agent(state: dict, use_plan: bool = False) -> str:
         text += chunk.content
     from config.llm_output import extract_block
     text = _strip_fences(extract_block(text, ("prefixes:", "mappings:"), "SingleAgent"))
+    if "mappings:" not in text:
+        # same answer-only re-ask as Automap's entity agent (agents/entity_agent.py), so both get the same
+        # recovery from replies that contain only reasoning
+        print("    [SingleAgent] Reply contained no YARRRML; asking once more for the document only")
+        reask = messages + [HumanMessage(content=(
+            "Your previous reply did not contain the YARRRML. Output ONLY the complete YARRRML document now: "
+            "start with `prefixes:`, then `mappings:`; no reasoning, no explanation, no markdown fences."))]
+        text = ""
+        try:
+            for chunk in llm.bind(max_tokens=int(os.getenv("REASK_MAX_TOKENS", "12000"))).stream(reask):
+                text += chunk.content
+        except Exception as exc:
+            print(f"    [SingleAgent] Re-ask failed: {type(exc).__name__}: {exc}")
+        text = _strip_fences(extract_block(text, ("prefixes:", "mappings:"), "SingleAgent"))
     if "mappings:" in text and not text.lstrip().startswith(("prefixes:", "mappings:")):
         text = text[text.find("prefixes:") if "prefixes:" in text else text.find("mappings:"):]
     return text

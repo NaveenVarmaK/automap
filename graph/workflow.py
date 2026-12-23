@@ -21,6 +21,22 @@ from config.telemetry import instrument_node
 import os
 
 
+def _is_network_error(exc: BaseException) -> bool:
+    """Timeouts / dropped connections to the LLM provider (worth retrying); never logic errors."""
+    names = {type(e).__name__ for e in (exc, exc.__cause__, exc.__context__) if e is not None}
+    return bool(names & {"ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException",
+                         "APITimeoutError", "APIConnectionError", "RemoteProtocolError", "ReadError",
+                         "ConnectError", "InternalServerError", "ServiceUnavailableError"}) \
+        or "timed out" in str(exc).lower()
+
+
+def _network_retry():
+    from langgraph.types import RetryPolicy
+    import os
+    return RetryPolicy(max_attempts=int(os.getenv("NODE_NETWORK_RETRIES", "3")), initial_interval=10.0,
+                       backoff_factor=2.0, retry_on=_is_network_error)
+
+
 def build_rml_graph():
     """Build the pipeline graph.
 
@@ -32,8 +48,10 @@ def build_rml_graph():
     workflow = StateGraph(AgentState)
 
     def add_node(name, fn):
-        # every node is timed and its LLM calls / validation verdicts logged (config/telemetry.py)
-        workflow.add_node(name, instrument_node(name, fn))
+        # every node is timed and its LLM calls / validation verdicts logged (config/telemetry.py);
+        # a network timeout or dropped connection to the LLM provider re-runs the node instead of
+        # crashing the whole run (a long batch will meet such errors)
+        workflow.add_node(name, instrument_node(name, fn), retry_policy=_network_retry())
 
     # Node Definitions
     add_node("analyze_schema", schema_agent_node)

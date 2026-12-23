@@ -17,6 +17,7 @@ ROLE_MODEL_ENV = {
     # experiment-only generators share the YARRRML generators' model and temperature
     "single_agent": "LLM_MODEL_YARRRML",
     "single_prompt_generator": "LLM_MODEL_YARRRML",
+    "hofer_baseline": "LLM_MODEL_YARRRML",   # evaluation/hofer_baseline.py (matched model)
     "cq_validator": "LLM_MODEL_CQ",
     "refiner": "LLM_MODEL_REFINER",
 }
@@ -31,6 +32,7 @@ ROLE_TEMPERATURE_ENV = {
     "relationship_linker": "LLM_TEMP_YARRRML",
     "single_agent": "LLM_TEMP_YARRRML",
     "single_prompt_generator": "LLM_TEMP_YARRRML",
+    "hofer_baseline": "LLM_TEMP_YARRRML",
     "cq_validator": "LLM_TEMP_CQ",
     "refiner": "LLM_TEMP_REFINER",
 }
@@ -48,6 +50,7 @@ DEFAULT_TEMPERATURES = {
     "relationship_linker": 0.3,
     "single_agent": 0.3,
     "single_prompt_generator": 0.3,
+    "hofer_baseline": 0.3,
     "cq_validator": 0.2,
     "refiner": 0.2,
 }
@@ -142,6 +145,7 @@ DEFAULT_TIMEOUTS = {
     "entity_builder": 280,
     "relationship_linker": 280,
     "single_agent": 280,
+    "hofer_baseline": 280,
     "single_prompt_generator": 280,
     "cq_validator": 280,
     "refiner": 280,
@@ -229,7 +233,7 @@ def get_llm(role: str | None = None):
             extra["seed"] = int(seed)
         # Cap on output tokens (reasoning included): stops runaway generations (one linker call produced 82k
         # tokens / 18 min on GTFS) without touching normal calls (largest seen: ~13k). 0 = no cap.
-        max_tokens = _int_env("LLM_MAX_TOKENS", 32000)
+        max_tokens = _int_env("LLM_MAX_TOKENS", 16000)   # largest useful reply seen ~13k; loops ran to 32k
         if max_tokens > 0:
             extra["max_tokens"] = max_tokens
         # Provider-specific request options as JSON, e.g. LLM_EXTRA_BODY='{"enable_thinking": false}' to switch

@@ -232,6 +232,7 @@ def main():
         "csv_path": os.getenv("INPUT_DATA_PATH") or os.getenv("INPUT_CSV_PATH"),
         "ontology_path": os.getenv("INPUT_ONTOLOGY_PATH"),
         "base_uri": raw_base_uri,
+        "base_uri_explicit": bool(args.base_uri or os.getenv("BASE_URI")),
         "competency_questions": competency_questions,
         "generated_cqs": [],
         "user_sparql_queries": user_sparql_queries,

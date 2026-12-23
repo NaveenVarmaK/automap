@@ -539,5 +539,34 @@ Generate the mappings: block now.
     for chunk in llm.stream(messages):
         result += chunk.content
     from config.llm_output import extract_block
+    out = _strip_markdown(extract_block(result, ("mappings:",), "EntityAgent").strip())
+    if has_mappings(out):
+        return out
+
+    # ── Answer-only re-ask ──────────────────────────────────────
+    # Reasoning models sometimes spend the whole reply reasoning (loops of "Wait, column X: map it") and
+    # never write the YAML; a retry of the whole attempt then starts from nothing. One short re-ask with
+    # an explicit answer-only instruction and a smaller output budget recovers most of these replies.
+    print("    [EntityAgent] Reply contained no mappings block; asking once more for the YAML only")
+    reask = messages + [HumanMessage(content=(
+        "Your previous reply did not contain the YAML. Output ONLY the `mappings:` block now: start the reply "
+        "with `mappings:`, no reasoning, no explanation, no markdown fences."))]
+    budget = int(os.getenv("REASK_MAX_TOKENS", "12000"))
+    result = ""
+    try:
+        for chunk in llm.bind(max_tokens=budget).stream(reask):
+            result += chunk.content
+    except Exception as exc:  # the re-ask is best effort; the caller handles an empty answer
+        print(f"    [EntityAgent] Re-ask failed: {type(exc).__name__}: {exc}")
     return _strip_markdown(extract_block(result, ("mappings:",), "EntityAgent").strip())
+
+
+def has_mappings(yarrrml_text: str) -> bool:
+    """True when the text parses as YAML with a non-empty `mappings:` dict."""
+    import yaml as _yaml
+    try:
+        doc = _yaml.safe_load(yarrrml_text or "")
+    except Exception:
+        return False
+    return isinstance(doc, dict) and isinstance(doc.get("mappings"), dict) and bool(doc["mappings"])
 

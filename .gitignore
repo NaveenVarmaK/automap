@@ -31,3 +31,6 @@ scripts/.env
 
 # downloaded owl:imports (tools/vocab_check.py, VOCAB_IMPORTS=fetch)
 data/cache/
+
+# local documentation (not part of the repository)
+docs/

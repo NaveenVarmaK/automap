@@ -1408,6 +1408,20 @@ def _build_mandatory_column_injection(missing_cols: list[str]) -> str:
     return "\n".join(lines)
 
 
+_LOCAL_PREFIX_URI = "http://example.org/source#"
+
+
+def _local_prefix(data) -> str:
+    """Prefix for properties the refiner coins for unmapped columns.
+
+    Normally `ex:` (http://example.org/). When the mapping binds `ex:` to an ontology namespace (an ontology
+    may declare ex: <http://example.org/fraud#>), coining terms there would invent ontology vocabulary, so a
+    separate local namespace `src:` is used instead."""
+    pfx = ((data or {}).get("prefixes") or {}) if isinstance(data, dict) else {}
+    ex = str(pfx.get("ex", "")).strip().strip('"')
+    return "ex" if not ex or ex.rstrip("/#") == "http://example.org" else "src"
+
+
 def _auto_inject_missing_columns(
     yarrrml_str: str,
     data: dict,
@@ -1443,6 +1457,7 @@ def _auto_inject_missing_columns(
     fixes: list[str] = []
     still_missing: list[str] = []
     lines = yarrrml_str.split("\n")
+    _lp = _local_prefix(data)
 
     for col in missing_cols:
         col_lower = col.lower().strip()
@@ -1453,15 +1468,15 @@ def _auto_inject_missing_columns(
         elif re.search(r'(lon|long|longitude)$', col_lower):
             pred, dtype = "geo:long", "xsd:decimal"
         elif re.search(r'(date|time|datetime|timestamp)$', col_lower):
-            pred, dtype = f"ex:{_to_camel_case(col)}", "xsd:dateTime"
+            pred, dtype = f"{_lp}:{_to_camel_case(col)}", "xsd:dateTime"
         elif re.search(r'(amt|amount|price|cost|fee|salary|revenue|total|balance)$', col_lower):
-            pred, dtype = f"ex:{_to_camel_case(col)}", "xsd:decimal"
+            pred, dtype = f"{_lp}:{_to_camel_case(col)}", "xsd:decimal"
         elif re.search(r'(pop|population|count|num|age|year|qty|quantity|rank|score)$', col_lower):
-            pred, dtype = f"ex:{_to_camel_case(col)}", "xsd:integer"
+            pred, dtype = f"{_lp}:{_to_camel_case(col)}", "xsd:integer"
         elif re.search(r'^(is_|has_)|(_flag|_bool)$', col_lower):
-            pred, dtype = f"ex:{_to_camel_case(col)}", "xsd:boolean"
+            pred, dtype = f"{_lp}:{_to_camel_case(col)}", "xsd:boolean"
         else:
-            pred, dtype = f"ex:{_to_camel_case(col)}", "xsd:string"
+            pred, dtype = f"{_lp}:{_to_camel_case(col)}", "xsd:string"
 
         # ── Best-fit mapping: always prefer the primary (largest) mapping.
         # The old name-similarity heuristic was picking small sub-mappings

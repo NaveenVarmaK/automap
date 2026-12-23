@@ -103,7 +103,8 @@ def run_group(dataset: str, llm: str, base_config: str, budget: int, max_n: int,
         print(f"\n[best-of-N] candidate {i + 1} | tokens used {used:,} / budget {budget:,}")
         try:
             m = rx.run_single(dataset, ds_cfg, llm, llm_env, levels, tag, base_config,
-                              extra_meta={"best_of_n": {"group": group, "index": i, "budget_tokens": budget}})
+                              extra_meta={"best_of_n": {"group": group, "index": i, "budget_tokens": budget}},
+                              run_num=i)   # distinct seed per candidate, otherwise the candidates are identical
         except Exception as exc:
             print(f"  [best-of-N] candidate crashed: {exc}")
             m = {"error": str(exc)}

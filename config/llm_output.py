@@ -22,7 +22,9 @@ Provider-, model- and dataset-agnostic: they rely on the answer formats our prom
 
 from __future__ import annotations
 
+import os
 import re
+import textwrap
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S | re.I)
 _LEAK_HEADER = re.compile(r"^\s*(?:<think>|\**\s*thinking(?: process)?\s*:?\**|here'?s a thinking process|"
@@ -48,10 +50,29 @@ def reasoning_leaked(text: str) -> bool:
     return bool(_LEAK_HEADER.match(head))
 
 
-def _note_leak(where: str) -> None:
+def _note_leak(where: str, text: str = "") -> None:
     global LEAKS_SEEN
     LEAKS_SEEN += 1
     print(f"    [{where}] model reasoning leaked into the reply; using the final answer block")
+    _save_raw(where, text)
+
+
+def _save_raw(where: str, text: str) -> None:
+    """Keep the raw leaked reply in <run_dir>/debug/ so a failed extraction can be inspected."""
+    if not text:
+        return
+    try:
+        from config import telemetry
+        run_dir = (getattr(telemetry, "_run", {}) or {}).get("dir")
+        if not run_dir:
+            return
+        d = os.path.join(run_dir, "debug")
+        os.makedirs(d, exist_ok=True)
+        name = re.sub(r"\W+", "_", where).strip("_").lower() or "llm"
+        with open(os.path.join(d, f"leaked_{name}_{LEAKS_SEEN}.md"), "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
 
 
 def extract_block(text: str, markers: tuple[str, ...], where: str = "LLM") -> str:
@@ -61,7 +82,7 @@ def extract_block(text: str, markers: tuple[str, ...], where: str = "LLM") -> st
     from the LAST marker line at column 0 to the end, else '' (so the caller's validation retries)."""
     if not reasoning_leaked(text):
         return text
-    _note_leak(where)
+    _note_leak(where, text)
     text = strip_think_tags(text)
     if not reasoning_leaked(text) and not text.lstrip().lower().startswith("thinking"):
         return text  # only <think> tags, now removed
@@ -71,10 +92,41 @@ def extract_block(text: str, markers: tuple[str, ...], where: str = "LLM") -> st
         return fenced[-1].strip()
     starts = [m.start() for m in marker_line.finditer(text)]
     if not starts:
-        return ""
+        # indented answer (e.g. written inside a numbered reasoning step): the last indented marker line and
+        # the lines below it that are indented at least as deeply, de-indented
+        indented = _last_indented_block(text, markers)
+        if indented:
+            return indented
+        # no marker line: the last code block is still the most likely answer (validation judges it)
+        blocks = [body for _, body in _FENCE.findall(text)]
+        return blocks[-1].strip() if blocks else ""
     # the final answer begins at the first marker line of the last answer region (several ADD_TO blocks
     # in a row belong to one answer; reasoning prose in between ends the region)
     return text[_answer_start(text, starts):].strip()
+
+
+def _last_indented_block(text: str, markers: tuple[str, ...]) -> str:
+    lines = text.split("\n")
+    pat = re.compile(r"^([ \t]+)(?:" + "|".join(re.escape(m) for m in markers) + r")")
+    hits = [i for i, l in enumerate(lines) if pat.match(l)]
+    if not hits:
+        return ""
+    # first marker of the last group of marker lines (prefixes: ... mappings: belong to one answer)
+    i = hits[-1]
+    for h in reversed(hits[:-1]):
+        between = lines[h + 1:i]
+        ind = len(pat.match(lines[h]).group(1))
+        if all(not l.strip() or len(l) - len(l.lstrip()) >= ind for l in between):
+            i = h
+        else:
+            break
+    ind = len(pat.match(lines[i]).group(1))
+    block = [lines[i]]
+    for l in lines[i + 1:]:
+        if l.strip() and len(l) - len(l.lstrip()) < ind:
+            break
+        block.append(l)
+    return textwrap.dedent("\n".join(block)).strip()
 
 
 def _answer_start(text: str, starts: list[int]) -> int:
@@ -96,7 +148,7 @@ def extract_last_json(text: str, where: str = "LLM") -> str:
     or drafts first), or the last fenced block holding one."""
     if not reasoning_leaked(text):
         return text
-    _note_leak(where)
+    _note_leak(where, text)
     text = strip_think_tags(text)
     fenced = [b for _, b in _FENCE.findall(text) if "{" in b]
     if fenced:
@@ -136,7 +188,7 @@ def extract_numbered_list(text: str, where: str = "LLM") -> str:
     """Clean reply -> unchanged. Leaked reply -> the LAST numbered list (a run of lines '1.', '2.', ...)."""
     if not reasoning_leaked(text):
         return text
-    _note_leak(where)
+    _note_leak(where, text)
     text = strip_think_tags(text)
     runs, cur, expect = [], [], 1
     for line in text.splitlines():

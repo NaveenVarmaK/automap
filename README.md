@@ -346,6 +346,26 @@ python -m evaluation.blinkg list
 
 Results go to `blinkg_table.md` and `blinkg_metrics.json` in the run folder: precision, recall and F1 per column at threshold 0.8, plus `blinkg_f1_mean`.
 
+## Revision experiments: one batch, one analysis
+
+```bash
+bash scripts/run_revision_batch.sh pilot     # one run of each kind of input: check before the real batch
+bash scripts/run_revision_batch.sh final     # main, hofer, ablations, cqsets, blinkg, noisy, scalability
+uv run python -m evaluation.analyze_revision --since <first run of the final batch>
+```
+
+The batch runs in stages, and each stage can be run on its own (`bash scripts/run_revision_batch.sh noisy`). Repeats are set per stage (`REPEAT_MAIN=5`, `REPEAT_ABL=3`, ...), and each repeat uses its own seed. Dataset groups: `--dataset suite:main|blinkg|noisy|scalability|pilot`. Guidance questions: `--cq-set blinded|original|auto`.
+
+The analysis reports, per dataset and configuration:
+- success rate and the primary metrics, with failed runs counted as 0, as mean ± std with bootstrap confidence intervals;
+- cost and self-correction;
+- CQ pass rate by question type;
+- permutation tests against `full`, Holm-corrected.
+
+Output: `report.md` and `tables.tex` in `data/experiments/analysis_<time>/`.
+
+Input generators: `scripts/prepare_credit_fraud.py`, `scripts/make_noisy_variants.py`, `scripts/make_scalability_grid.py`, `scripts/make_cq_prompts.py` + `scripts/register_cq_sets.py` (blinded guidance questions).
+
 ## Installation & Setup
 
 This project uses `uv` for fast Python dependency management and `docker` for containerised execution.

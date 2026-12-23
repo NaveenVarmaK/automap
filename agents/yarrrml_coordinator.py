@@ -27,7 +27,24 @@ from config.prefixes import WELL_KNOWN_PREFIXES as _WELL_KNOWN_PREFIXES
 # Prefix reconciliation
 # ────────────────────────────────────────────────────────────────────
 
-def _normalize_well_known_prefix_uris(yarrrml_str: str) -> str:
+def _ontology_prefix_map(state: dict) -> dict[str, str]:
+    """@prefix declarations of the input ontology file (plus any in the ontology text given to the agents)."""
+    out: dict[str, str] = {}
+    texts = []
+    path = state.get("ontology_path")
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                texts.append(fh.read(200000))       # prefixes are at the top
+        except OSError:
+            pass
+    for text in texts:
+        for m in re.finditer(r'@prefix\s+([\w-]*):\s*<([^>]+)>', text):
+            out.setdefault(m.group(1), m.group(2))
+    return out
+
+
+def _normalize_well_known_prefix_uris(yarrrml_str: str, ontology_prefixes: dict[str, str] | None = None) -> str:
     """Correct LLM-generated prefix URIs that differ from well-known canonical URIs.
 
     The most common case is ``schema: "https://schema.org/"`` being emitted by
@@ -49,8 +66,12 @@ def _normalize_well_known_prefix_uris(yarrrml_str: str) -> str:
     declared: dict[str, str] = (data.get("prefixes") or {})
     replacements: list[tuple[str, str, str]] = []  # (prefix, old_uri, new_uri)
 
+    onto = ontology_prefixes or {}
     for prefix, declared_uri in declared.items():
-        canonical = _WELL_KNOWN_PREFIXES.get(prefix) or _WELL_KNOWN_PREFIXES.get(prefix.lower())
+        # The ontology's own declaration wins: a prefix such as ex: may be bound by the ontology to
+        # http://example.org/fraud#, and forcing the "well-known" http://example.org/ would detach every
+        # ontology term (Credit Fraud: canonical F1 0.17 instead of the mapping's real quality).
+        canonical = onto.get(prefix) or _WELL_KNOWN_PREFIXES.get(prefix) or _WELL_KNOWN_PREFIXES.get(prefix.lower())
         if not canonical:
             continue
         # Normalise trailing separator for comparison
@@ -75,7 +96,8 @@ def _normalize_well_known_prefix_uris(yarrrml_str: str) -> str:
     return yarrrml_str
 
 
-def _reconcile_prefixes(yarrrml_str: str, ontology_raw: str = "") -> str:
+def _reconcile_prefixes(yarrrml_str: str, ontology_raw: str = "",
+                        ontology_file_prefixes: dict[str, str] | None = None) -> str:
     """Detect prefixes used in mappings but missing from the prefixes
     block and inject them automatically.
 
@@ -136,8 +158,12 @@ def _reconcile_prefixes(yarrrml_str: str, ontology_raw: str = "") -> str:
     # ── Resolve each missing prefix ──────────────────────────────
     new_lines: list[str] = []
     for prefix in sorted(missing):
+        # the ontology file's own declarations, then the well-known table, then the agents' ontology text
+        # (which also lists rdflib's default bindings, e.g. schema: <https://schema.org/>)
+        file_prefixes = ontology_file_prefixes or {}
         uri = (
-            _WELL_KNOWN_PREFIXES.get(prefix)
+            file_prefixes.get(prefix)
+            or _WELL_KNOWN_PREFIXES.get(prefix)
             or _WELL_KNOWN_PREFIXES.get(prefix.lower())
             or onto_prefixes.get(prefix)
             or onto_prefixes.get(prefix.lower())
@@ -214,7 +240,7 @@ def _prefixes_need_regeneration(old_plan: str, new_plan: str) -> bool:
     return bool(new_pfx - old_pfx)
 
 
-def _apply_base_uri_to_subjects(yarrrml_str: str, base_uri: str) -> tuple[str, list[str]]:
+def _apply_base_uri_to_subjects(yarrrml_str: str, base_uri: str, explicit: bool = False) -> tuple[str, list[str]]:
     """Rewrite all subject (``s:``) URI templates to use the user's base URI.
 
     Only subjects are rewritten — predicates, object properties, and
@@ -250,7 +276,9 @@ def _apply_base_uri_to_subjects(yarrrml_str: str, base_uri: str) -> tuple[str, l
     if not base_uri.endswith(("/", "#")):
         base_uri = base_uri + "/"
 
-    if base_uri.rstrip("/") == _DEFAULT_BASE.rstrip("/"):
+    # http://example.org/ is also the fallback when no base URI was given: skip it then, but not when it
+    # was set explicitly (benchmarks such as BLINKG prescribe exactly http://example.org/ for subjects)
+    if base_uri.rstrip("/") == _DEFAULT_BASE.rstrip("/") and not explicit:
         return yarrrml_str, []
 
     # Derive a short prefix name from the hostname
@@ -458,6 +486,15 @@ def _generate_with_subagents(state: dict, debug_dir: str, attempt_num: int, DEBU
         print("    [Coordinator] Step 2/3: Building entity mappings...")
         entity_output = call_entity_agent(state)
 
+    # Never replace the previous attempt's entity mappings with nothing: when the entity agent produced no
+    # usable mappings even after its answer-only re-ask, keep the last good ones (the relationship step and
+    # the validators then work on them) instead of sending an empty mapping through a whole attempt.
+    from agents.entity_agent import has_mappings
+    previous_entities = state.get("entity_yarrrml", "") or ""
+    if not has_mappings(entity_output) and has_mappings(previous_entities):
+        print("    [Coordinator] Entity agent returned no mappings; keeping the previous attempt's entity mappings")
+        entity_output = previous_entities
+
     if DEBUG_MODE:
         with open(os.path.join(debug_dir, f"attempt_{attempt_num}_prefixes.yaml"), "w") as f:
             f.write(prefixes_output)
@@ -576,12 +613,12 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
     # ── Step 6: Reconcile prefixes ────────────────────────────────
     # 6a. Normalise well-known prefix URIs (e.g. https://schema.org/ → http://schema.org/)
     #     before reconciliation so the KG namespaces match SPARQL queries.
-    final_yarrrml = _normalize_well_known_prefix_uris(final_yarrrml)
+    final_yarrrml = _normalize_well_known_prefix_uris(final_yarrrml, _ontology_prefix_map(state))
     # 6b. Auto-detect prefixes used in mappings but not declared, and
     #     inject them.  This eliminates "Prefix X not bound" errors that
     #     otherwise cause retry loops.
     ontology_raw = state.get("ontology_info", {}).get("raw", "")
-    final_yarrrml = _reconcile_prefixes(final_yarrrml, ontology_raw)
+    final_yarrrml = _reconcile_prefixes(final_yarrrml, ontology_raw, _ontology_prefix_map(state))
 
     # ── Step 7: Restore hyphenated column names ───────────────────
     # LLMs silently convert hyphens in column names to underscores
@@ -637,7 +674,8 @@ def coordinate_yarrrml_generation(state: dict) -> dict:
     # from the default http://example.org/, rewrite every s: template so
     # entity URIs live under the user's domain, not the ontology's namespace.
     user_base_uri = state.get("base_uri", "http://example.org/")
-    final_yarrrml, base_uri_changes = _apply_base_uri_to_subjects(final_yarrrml, user_base_uri)
+    final_yarrrml, base_uri_changes = _apply_base_uri_to_subjects(final_yarrrml, user_base_uri,
+                                                                  bool(state.get("base_uri_explicit")))
     for _chg in base_uri_changes:
         print(f"    [Coordinator] {_chg}")
 

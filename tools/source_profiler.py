@@ -455,6 +455,21 @@ def _sanitize_json(value):
     return value
 
 
+def _ints_as_text(x):
+    """Integers -> their exact decimal text in the normalised copy (only there; the input is untouched).
+
+    The mapping engine reads a JSON number field that is missing in some records as floating point, so
+    1952 became "1952.0" (invalid for xsd:gYear / xsd:integer). As text the value is kept verbatim; the
+    mapping still assigns the datatype. Booleans and floats are left as they are."""
+    if isinstance(x, dict):
+        return {k: _ints_as_text(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_ints_as_text(v) for v in x]
+    if isinstance(x, int) and not isinstance(x, bool):
+        return str(x)
+    return x
+
+
 def _profile_json(path: str, out_dir: str) -> InputProfile:
     with open(path, encoding="utf-8") as fh:
         doc = _sanitize_json(json.load(fh))
@@ -543,7 +558,7 @@ def _profile_json(path: str, out_dir: str) -> InputProfile:
 
     os.makedirs(os.path.dirname(norm_path) or ".", exist_ok=True)
     with open(norm_path, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, ensure_ascii=False, indent=1)
+        json.dump(_ints_as_text(doc), fh, ensure_ascii=False, indent=1)
     return InputProfile("json", path, [s for s in sources if s.fields], renames)
 
 

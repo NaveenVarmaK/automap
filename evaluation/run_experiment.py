@@ -66,7 +66,21 @@ DATASETS: dict[str, dict] = {
         "gold_kg_path": "data/input/hofer-imdb/diamond/diamonds-reference.nt",
         "base_uri": "http://example.com/",
         "cqs": "data/input/hofer-imdb/diamond/cqs.txt",
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_imdb.txt",
         "test_queries": "data/input/hofer-imdb/diamond/test_queries.json",
+    },
+    # Hofer et al.'s ORIGINAL input (their repo, data/kg-pipeline): a single film object with involvedPeople.
+    # movie_data.json above is a restructured copy; the gold KG is identical. Use this for the matched
+    # comparison with their method (config hofer_prompting) and report both metric sets.
+    "imdb_hofer_original": {
+        "csv_path": "data/kg-pipeline/experiments/llm4rml/diamonds-json/diamonds.json",
+        "ontology_path": "data/kg-pipeline/experiments/llm4rml/ontology.ttl",
+        "gold_kg_path": "data/kg-pipeline/experiments/llm4rml/diamonds-json/diamonds-reference.nt",
+        "base_uri": "http://mykg.org/resource/",   # the namespace their prompt prescribes
+        "cqs": "data/input/hofer-imdb/diamond/cqs.txt",
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_imdb.txt",
+        "test_queries": "data/input/hofer-imdb/diamond/test_queries.json",
+        "hofer_metrics": True,
     },
     "imdb_diamonds_csv": {
         "csv_path": "data/input/hofer-imdb/diamond/movie_data.csv",
@@ -74,6 +88,7 @@ DATASETS: dict[str, dict] = {
         "gold_kg_path": "data/input/hofer-imdb/diamond/diamonds-reference.nt",
         "base_uri": "http://example.com/",
         "cqs": "data/input/hofer-imdb/diamond/cqs.txt",
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_imdb.txt",
         "test_queries": "data/input/hofer-imdb/diamond/test_queries.json",
     },
     # Real Madrid metro GTFS (GTFS-Madrid-Bench seed data), multi-table; see data/input/gtfs-madrid-real/README.md
@@ -85,12 +100,25 @@ DATASETS: dict[str, dict] = {
         "gold_kg_path": "data/input/gtfs-madrid-real/gold/gold_kg_core.nt",
         "base_uri": "http://transport.linkeddata.es/madrid/metro/",
         "test_queries": "data/input/gtfs-madrid-real/test_queries_core.json",
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_gtfs_madrid.txt",
     },
     "gtfs_madrid_real_full": {
         "csv_path": "data/input/gtfs-madrid-real/csv",
         "ontology_path": "data/input/gtfs-madrid-real/ontology/gtfs-ontology-merged.ttl",
         "gold_kg_path": "data/input/gtfs-madrid-real/gold/gold_kg.nt",
         "base_uri": "http://transport.linkeddata.es/madrid/metro/",
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_gtfs_madrid.txt",
+    },
+    # Credit Fraud (Sparkov-simulated Kaggle data): card-clustered stratified sample of the full test file,
+    # 974 rows / 20% fraud (scripts/prepare_credit_fraud.py, seed 42); gold = the reference mapping on it
+    "credit_fraud_sample": {
+        "csv_path": "data/input/kaggle/Credit_Fraud/fraud_sample.csv",
+        "ontology_path": "data/input/kaggle/Credit_Fraud/cf-ontology.ttl",
+        "gold_kg_path": "data/input/kaggle/Credit_Fraud/gold_kg_sample.nt",
+        "base_uri": "http://example.org/fraud#",
+        "test_queries": "data/input/kaggle/Credit_Fraud/test_queries_sample.json",
+        "cqs": "data/input/kaggle/Credit_Fraud/cqs.txt",   # the 11 guidance CQs (same for every configuration)
+        "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_credit_fraud.txt",
     },
     # ── Add more datasets here ──────────────────────────────
     # keys: csv_path (CSV/JSON/XML), ontology_path, gold_kg_path, base_uri,
@@ -103,6 +131,41 @@ DATASETS: dict[str, dict] = {
     # },
 }
 
+# Noisy variants (scripts/make_noisy_variants.py, item 16): noisy_<dataset>_<headers|dates|nulls|all>, each with
+# its exact gold KG and test queries; same ontology, base URI and guidance CQs as the clean dataset.
+_NOISY = {
+    "credit_fraud": {"ontology_path": "data/input/kaggle/Credit_Fraud/cf-ontology.ttl",
+                     "base_uri": "http://example.org/fraud#",
+                     "cqs": "data/input/kaggle/Credit_Fraud/cqs.txt",
+                     "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_credit_fraud.txt"},
+    "gtfs_core": {"ontology_path": "data/input/gtfs-madrid-real/ontology/gtfs-ontology-merged.ttl",
+                  "base_uri": "http://transport.linkeddata.es/madrid/metro/",
+                  "cqs_blinded": "data/input/blinded_cqs/cqs_blinded_gtfs_madrid.txt"},
+}
+for _ds, _base in _NOISY.items():
+    for _v in ("headers", "dates", "nulls", "all"):
+        _d = f"data/input/noisy/{_ds}/{_v}"
+        if os.path.isdir(_d):
+            _files = sorted(f for f in os.listdir(_d) if f.endswith(".csv"))
+            DATASETS[f"noisy_{_ds}_{_v}"] = {
+                "csv_path": ",".join(f"{_d}/{f}" for f in _files) if len(_files) > 1 else f"{_d}/{_files[0]}",
+                "gold_kg_path": f"{_d}/gold.nt", "test_queries": f"{_d}/test_queries.json", **_base}
+
+# Scalability grid (scripts/make_scalability_grid.py, item 15): scal_w<10|25|50|100>_<small|schema|dbpedia>.
+# Same synthetic product data per width; the ontology is the catalog module alone or merged into schema.org /
+# DBpedia. No guidance CQs (auto). Suggested subset: the width sweep on "small" + the ontology sweep at w25.
+_SCAL_ONTO = {"small": "catalog_module.ttl", "schema": "catalog_plus_schema.ttl",
+              "dbpedia": "catalog_plus_dbpedia.ttl"}
+for _w in (10, 25, 50, 100):
+    for _lvl, _onto in _SCAL_ONTO.items():
+        _d = f"data/input/scalability/w{_w}"
+        if os.path.exists(f"{_d}/gold.nt") and os.path.exists(f"data/input/scalability/ontologies/{_onto}"):
+            DATASETS[f"scal_w{_w}_{_lvl}"] = {
+                "csv_path": f"{_d}/products.csv",
+                "ontology_path": f"data/input/scalability/ontologies/{_onto}",
+                "gold_kg_path": f"{_d}/gold.nt", "test_queries": f"{_d}/test_queries.json",
+                "base_uri": "http://example.org/catalog/"}
+
 # BLINKG benchmark cases (evaluation/blinkg.py), present when data/input/blinkg-main exists:
 # blinkg_s1_1A .. blinkg_s1_1H (CSV; *_json / *_xml variants for single-file cases), blinkg_s2_d1 .. d6,
 # blinkg_s2_complete, blinkg_s3_1, blinkg_s3_2. Run only when selected, e.g. --dataset "blinkg_s1_*".
@@ -113,6 +176,9 @@ except Exception as _exc:  # the benchmark is optional
     print(f"[WARN] BLINKG cases not registered: {_exc}")
 
 LLM_CONFIGS: dict[str, dict] = {
+    # default: exactly the model(s) configured in .env (provider, per-role models); the run is labelled
+    # with the resolved default model, e.g. "qwen3.5-27b"
+    "env": {},
     "gemma3-12b": {
         "LM_STUDIO_MODEL": "google/gemma-3-12b",
         "LLM_MODEL_DEFAULT": "google/gemma-3-12b",
@@ -142,6 +208,8 @@ def run_single(
     run_tag: str,
     config_name: str = "full",
     extra_meta: dict | None = None,
+    run_num: int = 0,
+    cq_set: str = "blinded",
 ) -> dict:
     """Execute one full pipeline run, evaluate, and return metrics dict.
 
@@ -153,11 +221,20 @@ def run_single(
     for key, val in llm_env.items():
         os.environ[key] = val
 
+    # Repeats must be independent samples: with a fixed seed (and a low temperature) the provider returns
+    # the same reply every time, so repeat k uses seed = base + k (still reproducible; recorded in the
+    # manifest). Without LLM_SEED nothing changes.
+    base_seed = _BASE_ENV.get("LLM_SEED", "").strip()
+    if base_seed.lstrip("-").isdigit():
+        os.environ["LLM_SEED"] = str(int(base_seed) + run_num)
+
     # Force fresh import so env changes take effect
     # (settings.py reads env at import-time via DEFAULT_MODEL)
     import importlib
     import config.settings as _cs
     importlib.reload(_cs)
+    if llm_name == "env":  # label with the model actually used
+        llm_name = str(_cs.get_llm_metadata().get("llm_default_model") or "env")
 
     from graph.workflow import build_rml_graph
 
@@ -173,6 +250,7 @@ def run_single(
         "csv_path": dataset_cfg["csv_path"],
         "ontology_path": dataset_cfg["ontology_path"],
         "base_uri": dataset_cfg.get("base_uri", "http://example.org/"),
+        "base_uri_explicit": bool(dataset_cfg.get("base_uri")),
         "schema_info": {},
         "ontology_info": {},
         "mapping_plan": {},
@@ -193,8 +271,15 @@ def run_single(
         "shacl_retry_count": 0,
     }
     initial_state.update(state_overrides)
-    if dataset_cfg.get("cqs"):  # fixed CQ list per dataset -> every configuration sees the same CQs
-        initial_state["competency_questions"] = _load_cqs(dataset_cfg["cqs"])
+    # Guidance CQs (same set for every configuration of a run batch), chosen with --cq-set:
+    #   blinded  - written by an LLM of another family, blind to the gold (data/input/blinded_cqs/)
+    #   original - the dataset's original list (as in the submitted paper)
+    #   auto     - none given: the pipeline generates its own
+    # "blinded" falls back to "original", then to "auto", when a dataset has no such list.
+    cq_set_used, cq_file = resolve_cq_set(dataset_cfg, cq_set)
+    if cq_file:
+        initial_state["competency_questions"] = _load_cqs(cq_file)
+    extra_meta = {**(extra_meta or {}), "cq_set": cq_set_used, "cq_file": cq_file}
 
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}
     telemetry.write_manifest(run_dir, initial_state,
@@ -204,22 +289,48 @@ def run_single(
 
     # ---------- Execute pipeline ----------
     t0 = time.time()
+    hofer_run = config_name == "hofer_prompting"
     try:
-        for event in app.stream(initial_state, config):
-            for node_name, output in event.items():
-                print(f"  [{node_name}]", end=" ")
-                if "messages" in output:
-                    print(output["messages"][-1][:80])
-                else:
-                    print()
-    except BaseException as exc:
-        telemetry.finalize_run(run_dir, status="crashed", error=f"{type(exc).__name__}: {exc}"[:500],
-                               elapsed_seconds=round(time.time() - t0, 3),
-                               dataset=dataset_name, llm=llm_name, config=config_name)
+        if hofer_run:  # external baseline: the authors' method, not Automap's graph
+            from evaluation.hofer_baseline import run_hofer
+            hofer_result = run_hofer(dataset_cfg["csv_path"], dataset_cfg["ontology_path"], run_dir)
+            print(f"  [hofer_prompting] {json.dumps(hofer_result['hofer'], default=str)[:300]}")
+        else:
+            for event in app.stream(initial_state, config):
+                for node_name, output in event.items():
+                    print(f"  [{node_name}]", end=" ")
+                    if "messages" in output:
+                        print(output["messages"][-1][:80])
+                    else:
+                        print()
+    except KeyboardInterrupt:
+        telemetry.finalize_run(run_dir, status="interrupted", elapsed_seconds=round(time.time() - t0, 3),
+                               dataset=dataset_name, llm_label=llm_name, config=config_name)
         raise
+    except BaseException as exc:
+        crash = f"{type(exc).__name__}: {exc}"[:500]
+        kg = os.path.join(run_dir, "knowledge_graph.nt")
+        if hofer_run or not os.path.exists(kg):
+            telemetry.finalize_run(run_dir, status="crashed", error=crash,
+                                   elapsed_seconds=round(time.time() - t0, 3),
+                                   dataset=dataset_name, llm_label=llm_name, config=config_name)
+            raise
+        # A KG was already produced before the crash (e.g. a provider timeout during a later repair
+        # attempt): evaluate that KG instead of losing the run, and mark the run as crashed_after_kg.
+        print(f"  [WARN] Crashed after a KG was produced ({crash[:120]}); evaluating the last KG")
+        crashed_after_kg = crash
+    else:
+        crashed_after_kg = None
     elapsed = time.time() - t0
 
-    result = app.get_state(config).values
+    if crashed_after_kg:
+        try:
+            state_values = app.get_state(config).values
+        except Exception:
+            state_values = {}
+        result = {**initial_state, **(state_values or {}), "rdf_output": os.path.join(run_dir, "knowledge_graph.nt")}
+    else:
+        result = hofer_result if hofer_run else app.get_state(config).values
 
     # Save YARRRML for inspection
     yarrrml = result.get("yarrrml_output", "")
@@ -249,6 +360,22 @@ def run_single(
     )
 
     metrics.update(blinkg_metrics)
+    if crashed_after_kg:
+        metrics["crashed_after_kg"] = True
+        metrics["error"] = crashed_after_kg
+
+    # Datasets from Hofer et al.: every configuration (Automap and the baseline) is also scored with the
+    # authors' RML_Evaluation, so results line up with their paper
+    if dataset_cfg.get("hofer_metrics"):
+        from evaluation.hofer_baseline import flatten_hofer, hofer_metrics
+        rdf = result.get("rdf_output", "")
+        if rdf and os.path.exists(rdf):
+            try:
+                metrics.update(flatten_hofer(hofer_metrics(rdf, dataset_cfg["gold_kg_path"])))
+            except Exception as exc:
+                print(f"  [WARN] Hofer metric failed: {exc}")
+    if hofer_run:
+        metrics.update({f"hofer_run_{k}": v for k, v in result.get("hofer", {}).items() if k != "attempts"})
 
     # Attach experiment metadata
     metrics["run_id"] = run_tag
@@ -256,6 +383,7 @@ def run_single(
     metrics["dataset"] = dataset_name
     metrics["llm"] = llm_name
     metrics["config"] = config_name
+    metrics["cq_set"] = cq_set_used
     metrics["levels_evaluated"] = ",".join(str(l) for l in sorted(levels))
 
     # Stamp per-agent model & temperature configuration
@@ -270,7 +398,7 @@ def run_single(
     rdf = result.get("rdf_output", "")
     kg_ok = bool(rdf and os.path.exists(rdf))
     summary = telemetry.finalize_run(run_dir, status="completed" if kg_ok else "no_kg", kg_ok=kg_ok,
-                                     elapsed_seconds=round(elapsed, 3), dataset=dataset_name, llm=llm_name,
+                                     elapsed_seconds=round(elapsed, 3), dataset=dataset_name, llm_label=llm_name,
                                      config=config_name,
                                      final_retry_count=result.get("retry_count", 0), eval_metrics=metrics)
     if summary:  # flat telemetry columns for the experiment CSV
@@ -310,6 +438,9 @@ EXPERIMENT_CONFIGS: dict[str, dict] = {
     "ontology_context_raw":     {"ONTOLOGY_CONTEXT": "raw"},
     "ontology_context_compact": {"ONTOLOGY_CONTEXT": "compact"},
     "single_pass":              {"SINGLE_PASS": "1"},
+    # external baseline (evaluation/hofer_baseline.py): Hofer et al.'s prompt, one RML generation + up to
+    # 2 Turtle repairs, executed with RMLMapper-Java; same model and temperature as Automap's generators
+    "hofer_prompting":          {},
     # experimental: deterministic entity planner reads the ontology file (off in "full")
     "deterministic_planner":    {"DETERMINISTIC_PLANNER": "1"},
     "with_shacl":               {"__state__": {"shacl_enabled": True}},
@@ -347,12 +478,37 @@ def apply_experiment_config(name: str) -> dict:
 # Batch runner
 # ──────────────────────────────────────────────────────────────
 
+CQ_SETS = ("blinded", "original", "auto")
+
+# Named dataset groups for --dataset suite:<name> (shell patterns, see DATASETS)
+SUITES: dict[str, list[str]] = {
+    "main":        ["imdb_hofer_original", "credit_fraud_sample", "gtfs_madrid_real_core"],
+    "blinkg":      ["blinkg_s1_1?", "blinkg_s2_d?", "blinkg_s3_?"],
+    "noisy":       ["noisy_*"],
+    "scalability": ["scal_w*_small", "scal_w25_schema", "scal_w25_dbpedia"],   # width sweep + ontology sweep
+    "scalability_full": ["scal_*"],
+    # one run of each kind of input, to catch problems cheaply before the final batch
+    "pilot":       ["imdb_hofer_original", "credit_fraud_sample", "gtfs_madrid_real_core", "blinkg_s1_1F",
+                    "blinkg_s2_d1", "noisy_credit_fraud_all", "scal_w10_small"],
+}
+
+
+def resolve_cq_set(dataset_cfg: dict, cq_set: str) -> tuple[str, str | None]:
+    """(set actually used, CQ file or None for auto)."""
+    order = {"blinded": ["cqs_blinded", "cqs"], "original": ["cqs"], "auto": []}[cq_set]
+    for key in order:
+        if dataset_cfg.get(key):
+            return ("blinded" if key == "cqs_blinded" else "original"), dataset_cfg[key]
+    return "auto", None
+
+
 def run_all(
     levels: list[int],
     repeat: int = 1,
     filter_dataset: str | None = None,
     filter_llm: str | None = None,
     configs: list[str] | None = None,
+    cq_set: str = "blinded",
 ) -> list[dict]:
     """Run the (dataset × LLM × configuration × repeat) experiment matrix."""
     configs = configs or ["full"]
@@ -360,11 +516,19 @@ def run_all(
     import fnmatch
     if filter_dataset is None:  # default matrix: the original datasets (benchmark cases run only when selected)
         datasets = {k: v for k, v in DATASETS.items() if not k.startswith("blinkg_")}
-    else:  # one name, a comma list, or shell patterns such as "blinkg_s1_*"
-        pats = [p.strip() for p in filter_dataset.split(",") if p.strip()]
+    else:  # one name, a comma list, shell patterns such as "blinkg_s1_*", or suite:<name>
+        pats = []
+        for p in (x.strip() for x in filter_dataset.split(",") if x.strip()):
+            if p.startswith("suite:"):
+                if p[6:] not in SUITES:
+                    print(f"[ERROR] Unknown suite '{p[6:]}'. Available: {list(SUITES)}")
+                    return []
+                pats += SUITES[p[6:]]
+            else:
+                pats.append(p)
         datasets = {k: v for k, v in DATASETS.items() if any(fnmatch.fnmatchcase(k, p) for p in pats)}
     llms = {k: v for k, v in LLM_CONFIGS.items()
-            if filter_llm is None or k == filter_llm}
+            if filter_llm in (None, "all") or k == filter_llm}
 
     if not datasets:
         print(f"[ERROR] Unknown dataset '{filter_dataset}'. Available: {list(DATASETS.keys())}")
@@ -398,7 +562,8 @@ def run_all(
             print(f"{'─' * 60}")
 
             try:
-                m = run_single(ds_name, ds_cfg, llm_name, llm_env, levels, run_tag, config_name)
+                m = run_single(ds_name, ds_cfg, llm_name, llm_env, levels, run_tag, config_name,
+                               extra_meta={"repeat": run_num}, run_num=run_num, cq_set=cq_set)
                 all_metrics.append(m)
             except Exception as exc:
                 err = {
@@ -474,12 +639,19 @@ Examples:
     )
     parser.add_argument(
         "--dataset", type=str, default=None,
-        help="Run only these datasets: a name, a comma list, or a pattern such as 'blinkg_s1_*'. "
+        help="Run only these datasets: a name, a comma list, a pattern such as 'blinkg_s1_*', or "
+             "suite:<main|blinkg|noisy|scalability|scalability_full|pilot>. "
              f"Available: {list(DATASETS.keys())}",
     )
     parser.add_argument(
-        "--llm", type=str, default=None,
-        help=f"Run only this LLM config. Available: {list(LLM_CONFIGS.keys())}",
+        "--llm", type=str, default="env",
+        help="LLM preset (default: env = the models in .env). 'all' runs every preset. "
+             f"Available: {list(LLM_CONFIGS.keys())}",
+    )
+    parser.add_argument(
+        "--cq-set", default="blinded", choices=list(CQ_SETS),
+        help="Guidance CQs: blinded (LLM of another family, blind to the gold; default), original (the "
+             "dataset's original list) or auto (none given, the pipeline generates its own).",
     )
     parser.add_argument(
         "--configs", nargs="+", default=["full"], choices=list(EXPERIMENT_CONFIGS),
@@ -496,6 +668,7 @@ Examples:
     if args.llm:
         print(f"LLM filter:        {args.llm}")
     print(f"Configurations:    {args.configs}")
+    print(f"Guidance CQs:      {args.cq_set}")
     print()
 
     run_all(
@@ -504,6 +677,7 @@ Examples:
         filter_dataset=args.dataset,
         filter_llm=args.llm,
         configs=args.configs,
+        cq_set=args.cq_set,
     )
 
 

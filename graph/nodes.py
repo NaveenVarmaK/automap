@@ -980,9 +980,15 @@ def yarrrml_coordinator_node(state):
     # http://mykg.org/resource/).  Re-applying here ensures the user's
     # BASE_URI is always respected in the final output.
     _user_base_uri = state.get("base_uri", "http://example.org/")
-    yarrrml, _base_uri_node_changes = _apply_base_uri(yarrrml, _user_base_uri)
+    yarrrml, _base_uri_node_changes = _apply_base_uri(yarrrml, _user_base_uri, bool(state.get("base_uri_explicit")))
     for _chg in _base_uri_node_changes:
         print(f"    [Coordinator/node] {_chg}")
+
+    # ── dbo:Work/runtime (a '/' in a constant term) -> full IRI, else yatter writes invalid Turtle.
+    #    Last, so every prefix is declared (missing ones are added by the reconciliation above).
+    yarrrml, slash_fixed = _expand_slashed_curies(yarrrml)
+    if slash_fixed:
+        print(f"    [Coordinator] Expanded {slash_fixed} term(s) with '/' in the local name to full IRIs")
 
     # ── Save per-attempt debug files ─────────────────────────
     run_dir = state.get("run_dir", "data/output/debug")
@@ -1105,6 +1111,66 @@ def _fix_language_suffix(yarrrml_str: str) -> tuple[str, int]:
     ("London@en", a plain string). The YARRRML form is `lang~lang` as the third item. Only the exact
     pattern reference + @tag is rewritten; nothing else changes."""
     return _LANG_SUFFIX.subn(lambda m: f"[{m.group(1).strip()}, $({m.group(2)}), {m.group(3)}~lang]", yarrrml_str)
+
+
+_SLASHED_CURIE = re.compile(r"^[A-Za-z][\w.-]*:[^\s,\[\]$()'\"]*/[^\s,\[\]$()'\"]*$")
+
+
+def _expand_slashed_curies(yarrrml_str: str) -> tuple[str, int]:
+    """Predicates / classes whose local name contains '/' (e.g. dbo:Work/runtime) -> full IRI.
+
+    A prefixed name cannot contain '/' in Turtle, so yatter emits invalid RML (`rr:constant dbo:Work/runtime`)
+    and every retry fails the same way although the term is correct. Written as a full IRI it translates.
+    Works on the parsed mapping (flow or block style), and only on constant terms: predicates (first item of a
+    po entry, `p`/`predicates` keys) and `a` / `rdf:type` classes; templates with $(...) such as
+    `ex:Person/$(id)` are left alone. The text is rewritten only when something changed."""
+    try:
+        data = pyyaml.safe_load(yarrrml_str)
+    except Exception:
+        return yarrrml_str, 0
+    if not isinstance(data, dict):
+        return yarrrml_str, 0
+    prefixes = data.get("prefixes") or {}
+    mappings = data.get("mappings") or {}
+    if not isinstance(prefixes, dict) or not isinstance(mappings, dict):
+        return yarrrml_str, 0
+    count = 0
+
+    def full(term):
+        nonlocal count
+        if not isinstance(term, str):
+            return term
+        t = term.strip()
+        if not _SLASHED_CURIE.match(t):
+            return term
+        pfx, local = t.split(":", 1)
+        if pfx not in prefixes or local.startswith("//"):
+            return term
+        count += 1
+        return f"{prefixes[pfx]}{local}"
+
+    for m in mappings.values():
+        if not isinstance(m, dict):
+            continue
+        for key in ("po", "predicateobjects"):
+            po = m.get(key)
+            if not isinstance(po, list):
+                continue
+            for i, entry in enumerate(po):
+                if isinstance(entry, list) and entry:
+                    if entry[0] in ("a", "rdf:type") and len(entry) > 1:
+                        po[i] = [entry[0], full(entry[1])] + list(entry[2:])
+                    else:
+                        po[i] = [full(entry[0])] + list(entry[1:])
+                elif isinstance(entry, dict):
+                    for pk in ("p", "predicates", "predicate"):
+                        if pk in entry:
+                            v = entry[pk]
+                            entry[pk] = [full(x) for x in v] if isinstance(v, list) else full(v)
+    if not count:
+        return yarrrml_str, 0
+    return pyyaml.safe_dump(data, sort_keys=False, default_flow_style=None, allow_unicode=True,
+                            width=100000), count
 
 
 def _fix_bare_brace_subjects(yarrrml_str: str) -> tuple[str, bool]:
