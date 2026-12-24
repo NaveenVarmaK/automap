@@ -616,6 +616,8 @@ def is_quota_error(exc: BaseException) -> bool:
     # limit of a free tier: stop the batch too, so it can be resumed later instead of failing every run
     if "ratelimiterror" in text or "error code: 429" in text:
         return True
+    if "error code: 402" in text or "insufficient credits" in text or "insufficient balance" in text:
+        return True     # OpenRouter / ModelScope: out of credit
     return "insufficient_user_quota" in text or "insufficient_quota" in text or \
         ("quota" in text and ("403" in text or "429" in text or "permissiondenied" in text))
 

@@ -203,6 +203,7 @@ def _resolve_temperature_for_role(role: str | None) -> float:
 # LLM_MODEL to override). "modelscope" = Alibaba ModelScope API-Inference (free tier, daily request limit).
 OPENAI_COMPAT_PROVIDERS = {
     "modelscope":    ("https://api-inference.modelscope.cn/v1", "Qwen/Qwen3.5-27B"),
+    "openrouter":    ("https://openrouter.ai/api/v1", "qwen/qwen3.8-27b"),
     "openai_compat": ("", ""),
 }
 
@@ -275,10 +276,18 @@ def get_llm(role: str | None = None):
         # off long "thinking" on Qwen3-style models where the provider supports it. Not set by default.
         body: dict = {}
         budget = thinking_budget()
+        openrouter = "openrouter.ai" in base_url
         if budget > 0:
             # Qwen3 "thinking" otherwise runs until max_tokens and leaves no room for the answer (seen with
             # Qwen3.8 on ModelScope: 16k reasoning tokens, empty reply); the budget forces an answer after it
-            body.update({"enable_thinking": True, "thinking_budget": budget})
+            if openrouter:
+                body["reasoning"] = {"max_tokens": budget}
+            else:
+                body.update({"enable_thinking": True, "thinking_budget": budget})
+        if openrouter:
+            # OpenRouter routes each call to one of many hosts, some serving 4-bit variants of the model: keep one
+            # precision for every call (OPENROUTER_QUANT, default fp8), cheapest host first, never other variants
+            body["provider"] = {"quantizations": [os.getenv("OPENROUTER_QUANT", "fp8")], "sort": "price"}
         extra_body = os.getenv("LLM_EXTRA_BODY", "").strip()
         if extra_body:
             import json as _json

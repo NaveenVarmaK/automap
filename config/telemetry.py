@@ -71,7 +71,7 @@ LAYER_ORDER = ["syntax", "logic", "materialization", "shacl", "cq"]
 
 _SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.I)
 _ENV_PREFIXES = ("RETRY_", "CQ_", "LLM_", "STRUCTURED_OUTPUT", "BASE_URI", "INPUT_", "TELEMETRY",
-                 "NO_", "SINGLE_", "PIPELINE_MODE", "DEBUG_PIPELINE", "COMET_MODEL", "LM_STUDIO_URL",
+                 "NO_", "SINGLE_", "PIPELINE_MODE", "DEBUG_PIPELINE", "COMET_MODEL", "LM_STUDIO_URL", "OPENROUTER_",
                  "ONTOLOGY_", "VOCAB_")
 _PACKAGES = ("langchain", "langchain-core", "langchain-openai", "langgraph", "morph-kgc", "yatter",
              "rdflib", "pyoxigraph", "pyshacl", "pandas", "openai")
