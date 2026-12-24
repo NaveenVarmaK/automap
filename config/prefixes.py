@@ -60,7 +60,7 @@ WELL_KNOWN_PREFIXES: dict[str, str] = {
     "ql":       "http://semweb.mmlab.be/ns/ql#",
     # ── Generic example namespace (last resort fallback) ─────────
     "ex":       "http://example.org/",
-    "src":      "http://example.org/source#",   # refiner-coined column properties when ex: is an ontology namespace
+    "local":    "http://example.org/local#",    # refiner-coined column properties when ex: is an ontology namespace
 }
 
 # Prefixes that YARRRML/Yatter treats as implicitly available —

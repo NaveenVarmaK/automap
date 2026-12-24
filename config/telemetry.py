@@ -573,6 +573,14 @@ def _env_flags() -> dict:
             if k.startswith(_ENV_PREFIXES) and not _SECRET.search(k)}
 
 
+def _provider_url() -> str | None:
+    try:
+        from config.settings import provider_base_url
+        return provider_base_url()
+    except Exception:
+        return os.getenv("LM_STUDIO_URL")
+
+
 def _lm_studio_models(models: set[str]) -> dict:
     """Model details (arch, quantisation, context) from LM Studio's REST API, if reachable."""
     if os.getenv("LLM_PROVIDER", "lm_studio") != "lm_studio":
@@ -627,7 +635,8 @@ def write_manifest(rdir: str, state: dict | None = None, argv: list[str] | None 
                 "code_diff_sha256": hashlib.sha256(code_diff.encode()).hexdigest()[:16] if code_diff else None},
         "environment": {"python": sys.version.split()[0], "platform": platform.platform(),
                         "hostname": platform.node(), "packages": _packages()},
-        "llm": {**llm, "seed": os.getenv("LLM_SEED"), "provider_url": os.getenv("LM_STUDIO_URL"),
+        "llm": {**llm, "seed": os.getenv("LLM_SEED"), "provider": os.getenv("LLM_PROVIDER", "lm_studio"),
+                "provider_url": _provider_url(),
                 "model_details": _lm_studio_models(models)},
         "retry_caps": {k: _retry_cap(k) for k in ("syntax", "logic", "shacl", "cq")},
         "experiment_config": experiment_config(),

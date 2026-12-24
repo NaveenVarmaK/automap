@@ -87,7 +87,8 @@ def load_runs() -> list[dict]:
             with open(mp, encoding="utf-8") as f:
                 man = json.load(f)
         exp = man.get("experiment", {}) or {}
-        r["_commit"] = (man.get("git") or {}).get("commit", "")
+        r["_commit"] = (man.get("git") or {}).get("commit", "") or ""
+        r["_code_dirty"] = (man.get("git") or {}).get("code_dirty")
         git = man.get("git") or {}
         # code-only fingerprint when available (older manifests: whole-repo diff, which also changes with .env)
         r["_diff"] = git.get("code_diff_sha256") if "code_diff_sha256" in git else git.get("diff_sha256", "")
@@ -216,7 +217,8 @@ def main(argv=None):
     if a.since:
         runs = [r for r in runs if r["_time"] >= a.since]
     if a.commit:
-        runs = [r for r in runs if r["_commit"].startswith(a.commit)]
+        # one code version: this commit AND no uncommitted code changes (code_dirty recorded as false)
+        runs = [r for r in runs if r["_commit"].startswith(a.commit) and r.get("_code_dirty") is False]
     if a.dataset:
         runs = [r for r in runs if any(fnmatch.fnmatchcase(r.get("dataset", ""), p) for p in a.dataset.split(","))]
     if a.config:
@@ -317,7 +319,7 @@ def main(argv=None):
              "Significance: two-sided permutation test vs `full`, Holm-corrected per metric; * p<0.05, ** p<0.01.", ""]
     if len(versions) > 1:
         lines += [f"**Warning: runs from {len(versions)} code versions** (commit, uncommitted-diff hash): "
-                  + ", ".join(f"{c or '?'}/{d or 'clean'}" for c, d in sorted(versions)), ""]
+                  + ", ".join(f"{c or '?'}/{d or 'clean'}" for c, d in sorted(versions, key=lambda v: (v[0] or "", v[1] or ""))), ""]
     lines += ["| dataset | CQs | config | runs | success | canonical F1 | query F1 | tokens | latency (s) |",
               "|---|---|---|---|---|---|---|---|---|"]
     tex = [r"\begin{tabular}{lllrrrrrr}", r"\toprule",

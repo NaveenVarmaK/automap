@@ -984,6 +984,16 @@ def yarrrml_coordinator_node(state):
     for _chg in _base_uri_node_changes:
         print(f"    [Coordinator/node] {_chg}")
 
+    # ── prefixes named like yatter keywords (src:, fn:, v: ...) are renamed, else translation breaks ──
+    yarrrml, _renamed = _rename_reserved_prefixes(yarrrml)
+    if _renamed:
+        print(f"    [Coordinator] Renamed prefix(es) that clash with YARRRML keywords: {', '.join(_renamed)}")
+
+    # ── rdf:langString without a language tag -> xsd:string (invalid RDF otherwise) ──
+    yarrrml, _ls = _fix_langstring_without_language(yarrrml)
+    if _ls:
+        print(f"    [Coordinator] Replaced rdf:langString without a language tag by xsd:string ({_ls}x)")
+
     # ── dbo:Work/runtime (a '/' in a constant term) -> full IRI, else yatter writes invalid Turtle.
     #    Last, so every prefix is declared (missing ones are added by the reconciliation above).
     yarrrml, slash_fixed = _expand_slashed_curies(yarrrml)
@@ -1171,6 +1181,46 @@ def _expand_slashed_curies(yarrrml_str: str) -> tuple[str, int]:
         return yarrrml_str, 0
     return pyyaml.safe_dump(data, sort_keys=False, default_flow_style=None, allow_unicode=True,
                             width=100000), count
+
+
+# Keys yatter normalises anywhere in the document (yatter/normalization.py): a PREFIX with one of these names
+# is rewritten as if it were that keyword (prefix `src:` became a `sources` list) and translation fails.
+_YATTER_RESERVED = {"a", "author", "f", "fn", "g", "graph", "i", "inversepredicate", "o", "object", "p", "pm",
+                    "pms", "po", "predicate", "s", "source", "src", "subject", "t", "target", "v"}
+
+
+def _rename_reserved_prefixes(yarrrml_str: str) -> tuple[str, list[str]]:
+    """Rename prefixes whose name yatter reserves (fn:, v:, src:, ...) and rewrite every use: name -> name + 'x'."""
+    try:
+        data = pyyaml.safe_load(yarrrml_str)
+    except Exception:
+        return yarrrml_str, []
+    pfx = (data or {}).get("prefixes") if isinstance(data, dict) else None
+    if not isinstance(pfx, dict):
+        return yarrrml_str, []
+    bad = [k for k in pfx if str(k).lower() in _YATTER_RESERVED]
+    if not bad:
+        return yarrrml_str, []
+    renames = {}
+    for k in bad:
+        new = f"{k}x"
+        while new in pfx:
+            new += "x"
+        renames[k] = new
+    out = yarrrml_str
+    for old, new in renames.items():
+        out = re.sub(rf"^(\s+){re.escape(old)}(\s*:)", rf"\g<1>{new}\2", out, flags=re.M)      # declaration
+        out = re.sub(rf"(?<![\w:/.#-]){re.escape(old)}:(?=[A-Za-z_$(])", f"{new}:", out)          # uses (CURIEs)
+    return out, [f"{o}: -> {n}:" for o, n in renames.items()]
+
+
+_LANGSTRING = re.compile(r"(\[\s*[^,\[\]]+,\s*[^,\[\]]+,\s*)(?:rdf:langString|<?http://www\.w3\.org/1999/02/22-rdf-syntax-ns#langString>?)(\s*\])")
+
+
+def _fix_langstring_without_language(yarrrml_str: str) -> tuple[str, int]:
+    """`[p, $(x), rdf:langString]` -> `[p, $(x), xsd:string]`: rdf:langString requires a language tag (given
+    with `en~lang`); without one the literal is invalid RDF and strict parsers reject the whole KG."""
+    return _LANGSTRING.subn(r"\1xsd:string\2", yarrrml_str)
 
 
 def _fix_bare_brace_subjects(yarrrml_str: str) -> tuple[str, bool]:

@@ -1408,7 +1408,7 @@ def _build_mandatory_column_injection(missing_cols: list[str]) -> str:
     return "\n".join(lines)
 
 
-_LOCAL_PREFIX_URI = "http://example.org/source#"
+_LOCAL_PREFIX_URI = "http://example.org/local#"
 
 
 def _local_prefix(data) -> str:
@@ -1416,10 +1416,10 @@ def _local_prefix(data) -> str:
 
     Normally `ex:` (http://example.org/). When the mapping binds `ex:` to an ontology namespace (an ontology
     may declare ex: <http://example.org/fraud#>), coining terms there would invent ontology vocabulary, so a
-    separate local namespace `src:` is used instead."""
+    separate local namespace `local:` is used instead (not `src`: yatter reads a key named src as `sources`)."""
     pfx = ((data or {}).get("prefixes") or {}) if isinstance(data, dict) else {}
     ex = str(pfx.get("ex", "")).strip().strip('"')
-    return "ex" if not ex or ex.rstrip("/#") == "http://example.org" else "src"
+    return "ex" if not ex or ex.rstrip("/#") == "http://example.org" else "local"
 
 
 def _auto_inject_missing_columns(

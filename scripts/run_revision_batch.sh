@@ -36,7 +36,7 @@ stage() {                              # stage <name> <args...>
   $RUN "$@" --resume $([ "${DRY_RUN:-0}" = "1" ] && echo --dry-run)
   local rc=$?
   if [ $rc -eq 3 ]; then
-    echo; echo "[STOPPED] Out of provider credit during stage '$name'. Top up, then rerun the same command."
+    echo; echo "[STOPPED] Out of provider credit or request limit during stage '$name'. Top up or wait for the limit to reset, then rerun the same command."
     exit 3
   elif [ $rc -ne 0 ]; then FAILED+=("$name"); fi
 }

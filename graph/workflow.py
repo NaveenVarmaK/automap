@@ -55,7 +55,8 @@ def _is_network_error(exc: BaseException) -> bool:
     names = {type(e).__name__ for e in (exc, exc.__cause__, exc.__context__) if e is not None}
     return bool(names & {"ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException",
                          "APITimeoutError", "APIConnectionError", "RemoteProtocolError", "ReadError",
-                         "ConnectError", "InternalServerError", "ServiceUnavailableError"}) \
+                         "ConnectError", "InternalServerError", "ServiceUnavailableError",
+                         "RateLimitError"}) \
         or "timed out" in str(exc).lower()
 
 

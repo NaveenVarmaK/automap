@@ -177,6 +177,8 @@ def _resolve_model_for_role(role: str | None) -> str:
         comet_model = os.getenv("COMET_MODEL")
         if comet_model:
             return comet_model
+    if provider in OPENAI_COMPAT_PROVIDERS:
+        return os.getenv("LLM_MODEL") or OPENAI_COMPAT_PROVIDERS[provider][1] or DEFAULT_MODEL
     # Fallback to shared default
     return DEFAULT_MODEL
 
@@ -195,6 +197,24 @@ def _resolve_temperature_for_role(role: str | None) -> float:
             return DEFAULT_TEMPERATURES[role]
     # Global fallback
     return 0.3
+
+
+# Any OpenAI-compatible API: name -> (default base URL, default model). Set LLM_API_KEY (and LLM_BASE_URL /
+# LLM_MODEL to override). "modelscope" = Alibaba ModelScope API-Inference (free tier, daily request limit).
+OPENAI_COMPAT_PROVIDERS = {
+    "modelscope":    ("https://api-inference.modelscope.cn/v1", "Qwen/Qwen3.5-27B"),
+    "openai_compat": ("", ""),
+}
+
+
+def provider_base_url() -> str | None:
+    """Base URL of the configured provider (recorded in the run manifest)."""
+    provider = os.getenv("LLM_PROVIDER", "lm_studio")
+    if provider == "comet":
+        return "https://api.cometapi.com/v1"
+    if provider in OPENAI_COMPAT_PROVIDERS:
+        return os.getenv("LLM_BASE_URL") or OPENAI_COMPAT_PROVIDERS[provider][0]
+    return os.getenv("LM_STUDIO_URL", "http://localhost:1234/v1")
 
 
 def get_llm(role: str | None = None):
@@ -249,6 +269,12 @@ def get_llm(role: str | None = None):
                 extra["extra_body"] = _json.loads(extra_body)
             except ValueError:
                 print(f"  [WARN] LLM_EXTRA_BODY is not valid JSON, ignored: {extra_body[:80]}")
+        # Rate limits (HTTP 429) are retried by the OpenAI client itself, honouring the provider's Retry-After;
+        # free tiers need more patience than paid ones. Failed 429 calls cost nothing.
+        extra["max_retries"] = _int_env("LLM_CLIENT_RETRIES", 8 if provider in OPENAI_COMPAT_PROVIDERS else 2)
+        # Some providers only allow Qwen3 "thinking" on streamed calls: LLM_STREAMING=1 streams every call.
+        if os.getenv("LLM_STREAMING", "0") == "1":
+            extra["streaming"] = True
         return ChatOpenAI(
             base_url=base_url,
             api_key=api_key,
@@ -275,6 +301,12 @@ def get_llm(role: str | None = None):
             os.getenv("COMET_API_KEY", ""),
             model_name,
         )
+
+    elif provider in OPENAI_COMPAT_PROVIDERS:
+        base_url = provider_base_url()
+        if not base_url:
+            raise ValueError(f"LLM_PROVIDER={provider} needs LLM_BASE_URL")
+        return _build_client(base_url, os.getenv("LLM_API_KEY", ""), model_name)
 
     # Fallback: lm_studio-style configuration
     lm_url = os.getenv("LM_STUDIO_URL", "http://localhost:1234/v1")

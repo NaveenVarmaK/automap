@@ -595,8 +595,8 @@ def run_all(
                 print(f"  [ERROR] Crashed: {exc}")
                 if is_quota_error(exc):
                     _write_csv(log_path, all_metrics)
-                    print("\n[STOPPED] The LLM provider reports insufficient credit/quota. Top up, then rerun the "
-                          "same command with --resume: finished runs are skipped.")
+                    print("\n[STOPPED] The LLM provider reports insufficient credit/quota or a request limit. Top up "
+                          "or wait for the limit to reset, then rerun the same command: finished runs are skipped.")
                     raise QuotaExhausted(str(exc)) from exc
 
             # Append-safe CSV write after every run
@@ -612,6 +612,10 @@ class QuotaExhausted(RuntimeError):
 
 def is_quota_error(exc: BaseException) -> bool:
     text = f"{type(exc).__name__} {exc}".lower()
+    # a rate limit that survived the client's and the node's retries (minutes of waiting) is a daily/hourly
+    # limit of a free tier: stop the batch too, so it can be resumed later instead of failing every run
+    if "ratelimiterror" in text or "error code: 429" in text:
+        return True
     return "insufficient_user_quota" in text or "insufficient_quota" in text or \
         ("quota" in text and ("403" in text or "429" in text or "permissiondenied" in text))
 
