@@ -573,6 +573,14 @@ def _env_flags() -> dict:
             if k.startswith(_ENV_PREFIXES) and not _SECRET.search(k)}
 
 
+def _thinking_budget() -> int | None:
+    try:
+        from config.settings import thinking_budget
+        return thinking_budget()
+    except Exception:
+        return None
+
+
 def _provider_url() -> str | None:
     try:
         from config.settings import provider_base_url
@@ -636,6 +644,7 @@ def write_manifest(rdir: str, state: dict | None = None, argv: list[str] | None 
         "environment": {"python": sys.version.split()[0], "platform": platform.platform(),
                         "hostname": platform.node(), "packages": _packages()},
         "llm": {**llm, "seed": os.getenv("LLM_SEED"), "provider": os.getenv("LLM_PROVIDER", "lm_studio"),
+                "thinking_budget": _thinking_budget(),
                 "provider_url": _provider_url(),
                 "model_details": _lm_studio_models(models)},
         "retry_caps": {k: _retry_cap(k) for k in ("syntax", "logic", "shacl", "cq")},

@@ -207,6 +207,13 @@ OPENAI_COMPAT_PROVIDERS = {
 }
 
 
+def thinking_budget() -> int:
+    """Reasoning-token budget per call (LLM_THINKING_BUDGET; default 8000 on hosted OpenAI-compatible providers,
+    off elsewhere). 0 = no budget sent."""
+    default = 8000 if os.getenv("LLM_PROVIDER", "lm_studio") in OPENAI_COMPAT_PROVIDERS else 0
+    return _int_env("LLM_THINKING_BUDGET", default)
+
+
 def provider_base_url() -> str | None:
     """Base URL of the configured provider (recorded in the run manifest)."""
     provider = os.getenv("LLM_PROVIDER", "lm_studio")
@@ -266,13 +273,21 @@ def get_llm(role: str | None = None):
             extra["max_tokens"] = max_tokens
         # Provider-specific request options as JSON, e.g. LLM_EXTRA_BODY='{"enable_thinking": false}' to switch
         # off long "thinking" on Qwen3-style models where the provider supports it. Not set by default.
+        body: dict = {}
+        budget = thinking_budget()
+        if budget > 0:
+            # Qwen3 "thinking" otherwise runs until max_tokens and leaves no room for the answer (seen with
+            # Qwen3.8 on ModelScope: 16k reasoning tokens, empty reply); the budget forces an answer after it
+            body.update({"enable_thinking": True, "thinking_budget": budget})
         extra_body = os.getenv("LLM_EXTRA_BODY", "").strip()
         if extra_body:
             import json as _json
             try:
-                extra["extra_body"] = _json.loads(extra_body)
+                body.update(_json.loads(extra_body))
             except ValueError:
                 print(f"  [WARN] LLM_EXTRA_BODY is not valid JSON, ignored: {extra_body[:80]}")
+        if body:
+            extra["extra_body"] = body
         # The OpenAI client retries timeouts, 429 and 5xx itself; a timed-out call is regenerated from scratch,
         # so keep this small. Longer waits (rate limits, dropped connections) are handled by the node retry
         # policy in graph/workflow.py.
