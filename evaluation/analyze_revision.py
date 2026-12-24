@@ -72,6 +72,26 @@ def run_time(run_id: str) -> str:
     return m.group(1) if m else ""
 
 
+def _rate_limited_calls(run_dir: str) -> int:
+    """LLM calls of a run that failed on a provider limit (HTTP 429 / quota). An agent may fall back after such
+    a failure and the run still finish, but then it measured the provider limit, not the method."""
+    path = os.path.join(run_dir, "telemetry", "llm_calls.jsonl")
+    if not os.path.exists(path):
+        return 0
+    n = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                call = json.loads(line)
+            except ValueError:
+                continue
+            err = str(call.get("error") or "")
+            if call.get("status") == "error" and ("429" in err or "RateLimit" in err or "quota" in err.lower()
+                                                  or "402" in err or "insufficient" in err.lower()):
+                n += 1
+    return n
+
+
 def load_runs() -> list[dict]:
     rows = {}
     for path in sorted(glob.glob(os.path.join(EXP, "experiment_log_*.csv"))):
@@ -89,6 +109,7 @@ def load_runs() -> list[dict]:
         exp = man.get("experiment", {}) or {}
         r["_commit"] = (man.get("git") or {}).get("commit", "") or ""
         r["_code_dirty"] = (man.get("git") or {}).get("code_dirty")
+        r["_rate_limited"] = _rate_limited_calls(os.path.join(EXP, rid))
         git = man.get("git") or {}
         # code-only fingerprint when available (older manifests: whole-repo diff, which also changes with .env)
         r["_diff"] = git.get("code_diff_sha256") if "code_diff_sha256" in git else git.get("diff_sha256", "")
@@ -219,6 +240,13 @@ def main(argv=None):
     if a.commit:
         # one code version: this commit AND no uncommitted code changes (code_dirty recorded as false)
         runs = [r for r in runs if r["_commit"].startswith(a.commit) and r.get("_code_dirty") is False]
+    limited = [r["run_id"] for r in runs if r.get("_rate_limited")]
+    if limited:
+        print(f"[excluded] {len(limited)} run(s) had LLM calls fail on a provider limit (429/quota) and are left out; "
+              f"delete their folders and resume the batch to rerun them:")
+        for rid in limited:
+            print(f"    data/experiments/{rid}")
+        runs = [r for r in runs if not r.get("_rate_limited")]
     if a.dataset:
         runs = [r for r in runs if any(fnmatch.fnmatchcase(r.get("dataset", ""), p) for p in a.dataset.split(","))]
     if a.config:
