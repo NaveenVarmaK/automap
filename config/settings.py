@@ -243,6 +243,10 @@ def get_llm(role: str | None = None):
     # Per-role timeout: env override → role default → global fallback
     global_timeout = float(os.getenv("LLM_TIMEOUT", "0"))
     role_timeout = DEFAULT_TIMEOUTS.get(role, 300) if role else 300
+    if provider in OPENAI_COMPAT_PROVIDERS:
+        # free hosted endpoints generate ~40 tokens/s with Qwen3 thinking: a reply up to LLM_MAX_TOKENS
+        # (16k) needs ~400 s, so the per-role limits tuned for faster providers would cut normal calls off
+        role_timeout = max(role_timeout, 600)
     timeout = global_timeout if global_timeout > 0 else role_timeout
 
     # ── Build the ChatOpenAI instance per provider ───────────────
@@ -269,11 +273,14 @@ def get_llm(role: str | None = None):
                 extra["extra_body"] = _json.loads(extra_body)
             except ValueError:
                 print(f"  [WARN] LLM_EXTRA_BODY is not valid JSON, ignored: {extra_body[:80]}")
-        # Rate limits (HTTP 429) are retried by the OpenAI client itself, honouring the provider's Retry-After;
-        # free tiers need more patience than paid ones. Failed 429 calls cost nothing.
-        extra["max_retries"] = _int_env("LLM_CLIENT_RETRIES", 8 if provider in OPENAI_COMPAT_PROVIDERS else 2)
-        # Some providers only allow Qwen3 "thinking" on streamed calls: LLM_STREAMING=1 streams every call.
-        if os.getenv("LLM_STREAMING", "0") == "1":
+        # The OpenAI client retries timeouts, 429 and 5xx itself; a timed-out call is regenerated from scratch,
+        # so keep this small. Longer waits (rate limits, dropped connections) are handled by the node retry
+        # policy in graph/workflow.py.
+        extra["max_retries"] = _int_env("LLM_CLIENT_RETRIES", 2)
+        # Stream every call (LLM_STREAMING=1; default on for hosted OpenAI-compatible providers): their gateways
+        # cut non-streamed requests after a few minutes (ModelScope: 504 at ~360 s), and a long thinking reply
+        # takes longer than that. Streaming keeps the connection busy; the reply and token usage are unchanged.
+        if os.getenv("LLM_STREAMING", "1" if provider in OPENAI_COMPAT_PROVIDERS else "0") == "1":
             extra["streaming"] = True
         return ChatOpenAI(
             base_url=base_url,

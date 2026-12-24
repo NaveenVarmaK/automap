@@ -20,7 +20,7 @@ from config import settings  # noqa: E402  (loads .env)
 provider = os.getenv("LLM_PROVIDER", "lm_studio")
 print(f"provider={provider}  url={settings.provider_base_url()}  model={settings._resolve_model_for_role('mapper_agent')}")
 print(f"api key set: {bool(os.getenv('LLM_API_KEY') or os.getenv('COMET_API_KEY'))}  "
-      f"streaming={os.getenv('LLM_STREAMING', '0')}  extra_body={os.getenv('LLM_EXTRA_BODY') or '-'}")
+      f"streaming={settings.get_llm('mapper_agent').streaming}  extra_body={os.getenv('LLM_EXTRA_BODY') or '-'}")
 llm = settings.get_llm("mapper_agent")
 prompt = ("Map the CSV column `amt` (transaction amount, e.g. 12.50) to one property of this ontology: "
           "ex:amount (xsd:decimal), ex:city (xsd:string). Answer with exactly one line: <column> -> <property>")
